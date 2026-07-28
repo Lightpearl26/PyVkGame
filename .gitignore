@@ -179,3 +179,17 @@ cython_debug/
 #  refer to https://docs.cursor.com/context/ignore-files
 .cursorignore
 .cursorindexingignore
+
+# --- PyVkGame custom additions ---
+_TRASH/
+native/streamline_native/dist/
+native/streamline_native/build/
+native/streamline_native/*.egg-info/
+native/streamline_native/__pycache__/
+native/streamline_runtime/bin/
+build/
+dist/
+tests/__pycache__/
+*.egg-info/
+
+# --- End custom additions ---

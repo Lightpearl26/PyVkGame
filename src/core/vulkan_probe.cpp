@@ -10,6 +10,7 @@ namespace pvk {
 namespace {
 
 constexpr std::string_view kValidationLayer = "VK_LAYER_KHRONOS_validation";
+VkInstance g_active_instance = VK_NULL_HANDLE;
 
 std::string device_type_name(VkPhysicalDeviceType type) {
     switch (type) {
@@ -41,7 +42,9 @@ std::vector<std::string> device_extensions(VkPhysicalDevice device) {
     return names;
 }
 
-DeviceInfo describe(VkPhysicalDevice device) {
+}  // namespace
+
+DeviceInfo describe_device(VkPhysicalDevice device) {
     DeviceInfo info;
 
     VkPhysicalDeviceDriverProperties driver{};
@@ -98,7 +101,12 @@ DeviceInfo describe(VkPhysicalDevice device) {
     return info;
 }
 
-}  // namespace
+void set_active_instance(VkInstance instance) noexcept { g_active_instance = instance; }
+
+bool load_vulkan_loader() {
+    static const bool loaded = volkInitialize() == VK_SUCCESS;
+    return loaded;
+}
 
 std::string format_version(std::uint32_t packed) {
     return std::to_string(VK_API_VERSION_MAJOR(packed)) + "." +
@@ -124,7 +132,7 @@ std::vector<std::string> DeviceInfo::missing_baseline() const {
 
 ProbeResult probe_vulkan() {
     ProbeResult result;
-    if (volkInitialize() != VK_SUCCESS) {
+    if (!load_vulkan_loader()) {
         result.error = "Vulkan loader not found (is a Vulkan driver installed?)";
         return result;
     }
@@ -153,9 +161,10 @@ ProbeResult probe_vulkan() {
     vkEnumeratePhysicalDevices(instance, &count, nullptr);
     std::vector<VkPhysicalDevice> devices(count);
     vkEnumeratePhysicalDevices(instance, &count, devices.data());
-    for (VkPhysicalDevice d : devices) result.devices.push_back(describe(d));
+    for (VkPhysicalDevice d : devices) result.devices.push_back(describe_device(d));
 
     vkDestroyInstance(instance, nullptr);
+    if (g_active_instance != VK_NULL_HANDLE) volkLoadInstanceOnly(g_active_instance);
     return result;
 }
 

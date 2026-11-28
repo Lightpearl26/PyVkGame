@@ -20,13 +20,17 @@ include(cmake/Dependencies.cmake)
 add_library(pyvkgame_core STATIC
   src/core/version.cpp
   src/core/vulkan_probe.cpp
+  src/core/context.cpp
+  src/platform/window.cpp
+  src/frame/swapchain.cpp
+  src/frame/renderer.cpp
   ${volk_SOURCE_DIR}/volk.c
 )
 target_include_directories(pyvkgame_core
   PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/src
-  PRIVATE ${volk_SOURCE_DIR}
+          ${volk_SOURCE_DIR}
 )
-target_link_libraries(pyvkgame_core PUBLIC Vulkan::Headers ${CMAKE_DL_LIBS})
+target_link_libraries(pyvkgame_core PUBLIC Vulkan::Headers PRIVATE glfw ${CMAKE_DL_LIBS})
 target_compile_definitions(pyvkgame_core
   PUBLIC  VK_NO_PROTOTYPES
           PYVKGAME_VERSION="${PROJECT_VERSION}"

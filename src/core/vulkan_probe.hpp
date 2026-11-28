@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+#include <vulkan/vulkan_core.h>
+
 namespace pvk {
 
 /// Capabilities of one physical device, focused on what PyVkGame requires
@@ -46,6 +48,16 @@ struct ProbeResult {
 /// Load the Vulkan loader, create a temporary instance and report every
 /// physical device. Never throws: failures are reported in ProbeResult::error.
 ProbeResult probe_vulkan();
+
+/// Describe one physical device (the loader and instance functions must be loaded).
+DeviceInfo describe_device(VkPhysicalDevice device);
+
+/// Make sure the Vulkan loader is loaded through volk. Returns false if absent.
+bool load_vulkan_loader();
+
+/// Register the instance owned by the live Context (or VK_NULL_HANDLE). probe_vulkan()
+/// reloads its function pointers afterwards, since volk keeps them in globals.
+void set_active_instance(VkInstance instance) noexcept;
 
 /// Format a packed Vulkan version as "major.minor.patch".
 std::string format_version(std::uint32_t packed);

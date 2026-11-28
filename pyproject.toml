@@ -31,7 +31,14 @@ PYVKGAME_BUILD_TESTS = "OFF"
 
 [tool.pytest.ini_options]
 testpaths = ["tests/python"]
+markers = ["gui: opens windows (needs PYVKGAME_GUI_TESTS=1, see tools/test_gui.sh)"]
 
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["pyvkgame"]

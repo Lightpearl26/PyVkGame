@@ -20,9 +20,13 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
 
-      - name: Install Vulkan runtime (software lavapipe)
+      - name: Install Linux build deps, Vulkan runtime (lavapipe) and Xvfb
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y ninja-build libvulkan1 mesa-vulkan-drivers vulkan-validationlayers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libvulkan1 mesa-vulkan-drivers vulkan-validationlayers \
+            xvfb libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
+            libxkbcommon-dev libwayland-dev wayland-protocols pkg-config
 
       - name: C++ tests (Catch2)
         run: |
@@ -34,7 +38,12 @@ jobs:
         run: python -m pip install ".[dev]"
 
       - name: Python tests (pytest)
+        if: runner.os != 'Linux'
         run: python -m pytest -v
+
+      - name: Python tests including window tests (pytest in Xvfb)
+        if: runner.os == 'Linux'
+        run: PYTHON=python tools/test_gui.sh -v
 
       - name: Vulkan report
         run: python -m pyvkgame.info

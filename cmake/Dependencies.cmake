@@ -38,3 +38,40 @@ FetchContent_Declare(glfw
   GIT_TAG        3.4
   GIT_SHALLOW    TRUE)
 FetchContent_MakeAvailable(glfw)
+
+# Vulkan Memory Allocator (header-only; implemented in src/memory/vma.cpp).
+FetchContent_Declare(vma
+  GIT_REPOSITORY https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git
+  GIT_TAG        v3.3.0
+  GIT_SHALLOW    TRUE
+  SOURCE_SUBDIR  _no_cmake_)
+
+# SPIRV-Reflect: we compile spirv_reflect.c ourselves.
+FetchContent_Declare(spirv_reflect
+  GIT_REPOSITORY https://github.com/KhronosGroup/SPIRV-Reflect.git
+  GIT_TAG        vulkan-sdk-1.4.309.0
+  GIT_SHALLOW    TRUE
+  SOURCE_SUBDIR  _no_cmake_)
+
+# stb_image for PNG/JPEG/BMP/TGA loading (single header, pinned commit).
+FetchContent_Declare(stb
+  GIT_REPOSITORY https://github.com/nothings/stb.git
+  GIT_TAG        6b5799bae8a1fe3792691ef4b72ae26434c3e799
+  SOURCE_SUBDIR  _no_cmake_)
+
+FetchContent_MakeAvailable(vma spirv_reflect stb)
+
+# glslang: runtime GLSL compiler (C interface) and the glslang executable used to
+# compile the built-in shaders at build time. No HLSL front end, no optimizer.
+set(GLSLANG_TESTS OFF CACHE BOOL "" FORCE)
+set(GLSLANG_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+set(ENABLE_HLSL OFF CACHE BOOL "" FORCE)
+set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
+set(ENABLE_SPVREMAPPER OFF CACHE BOOL "" FORCE)
+set(ENABLE_GLSLANG_BINARIES ON CACHE BOOL "" FORCE)
+set(BUILD_EXTERNAL OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(glslang
+  GIT_REPOSITORY https://github.com/KhronosGroup/glslang.git
+  GIT_TAG        15.2.0
+  GIT_SHALLOW    TRUE)
+FetchContent_MakeAvailable(glslang)

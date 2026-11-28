@@ -16,21 +16,89 @@ endif()
 
 include(cmake/Dependencies.cmake)
 
+# ---------------------------------------------------------------- embedded files
+# Built-in GLSL is compiled to SPIR-V at build time by the glslang executable we build,
+# then embedded (with the include files) as C++ arrays.
+set(PVK_GEN_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
+set(PVK_EMBED_DIR ${PVK_GEN_DIR}/embedded)
+file(MAKE_DIRECTORY ${PVK_EMBED_DIR})
+set(PVK_EMBEDDED_HEADERS "")
+
+function(pvk_embed_text input symbol header)
+  add_custom_command(
+    OUTPUT ${PVK_EMBED_DIR}/${header}
+    COMMAND ${CMAKE_COMMAND} -DINPUT=${input} -DOUTPUT=${PVK_EMBED_DIR}/${header}
+            -DSYMBOL=${symbol} -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedFile.cmake
+    DEPENDS ${input} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedFile.cmake
+    VERBATIM)
+  set(PVK_EMBEDDED_HEADERS ${PVK_EMBEDDED_HEADERS} ${PVK_EMBED_DIR}/${header} PARENT_SCOPE)
+endfunction()
+
+function(pvk_embed_shader input symbol header)
+  get_filename_component(name ${input} NAME)
+  set(spv ${PVK_GEN_DIR}/${name}.spv)
+  add_custom_command(
+    OUTPUT ${spv}
+    COMMAND $<TARGET_FILE:glslang-standalone> -V --target-env vulkan1.3
+            -I${CMAKE_CURRENT_SOURCE_DIR}/shaders/include -o ${spv} ${input}
+    DEPENDS ${input} glslang-standalone
+    VERBATIM)
+  add_custom_command(
+    OUTPUT ${PVK_EMBED_DIR}/${header}
+    COMMAND ${CMAKE_COMMAND} -DINPUT=${spv} -DOUTPUT=${PVK_EMBED_DIR}/${header}
+            -DSYMBOL=${symbol} -DBINARY=1 -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedFile.cmake
+    DEPENDS ${spv} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedFile.cmake
+    VERBATIM)
+  set(PVK_EMBEDDED_HEADERS ${PVK_EMBEDDED_HEADERS} ${PVK_EMBED_DIR}/${header} PARENT_SCOPE)
+endfunction()
+
+pvk_embed_text(${CMAKE_CURRENT_SOURCE_DIR}/shaders/include/pyvkgame.glsl kPyvkgameGlsl pyvkgame_glsl.hpp)
+pvk_embed_shader(${CMAKE_CURRENT_SOURCE_DIR}/shaders/builtin/fullscreen.vert kFullscreenVertSpirv fullscreen_vert.hpp)
+add_custom_target(pyvkgame_embedded DEPENDS ${PVK_EMBEDDED_HEADERS})
+
+# ---------------------------------------------------------------- third-party units
+# Compiled with warnings off: these are vendored implementation files.
+add_library(pyvkgame_thirdparty STATIC
+  src/memory/vma.cpp
+  src/resources/image_loader.cpp
+  ${spirv_reflect_SOURCE_DIR}/spirv_reflect.c
+)
+target_include_directories(pyvkgame_thirdparty
+  PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${volk_SOURCE_DIR} ${vma_SOURCE_DIR}/include
+         ${spirv_reflect_SOURCE_DIR} ${stb_SOURCE_DIR})
+target_link_libraries(pyvkgame_thirdparty PUBLIC Vulkan::Headers)
+target_compile_definitions(pyvkgame_thirdparty PUBLIC VK_NO_PROTOTYPES)
+if(MSVC)
+  target_compile_options(pyvkgame_thirdparty PRIVATE /w)
+else()
+  target_compile_options(pyvkgame_thirdparty PRIVATE -w)
+endif()
+
 # ---------------------------------------------------------------- core library
 add_library(pyvkgame_core STATIC
   src/core/version.cpp
   src/core/vulkan_probe.cpp
   src/core/context.cpp
   src/platform/window.cpp
+  src/memory/deletion_queue.cpp
+  src/memory/gpu.cpp
+  src/resources/resources.cpp
+  src/shader/glslang_compiler.cpp
+  src/shader/shader_system.cpp
+  src/pipeline/pipeline.cpp
   src/frame/swapchain.cpp
   src/frame/renderer.cpp
   ${volk_SOURCE_DIR}/volk.c
 )
+add_dependencies(pyvkgame_core pyvkgame_embedded)
 target_include_directories(pyvkgame_core
   PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/src
           ${volk_SOURCE_DIR}
+  PRIVATE ${PVK_GEN_DIR}
 )
-target_link_libraries(pyvkgame_core PUBLIC Vulkan::Headers PRIVATE glfw ${CMAKE_DL_LIBS})
+target_link_libraries(pyvkgame_core
+  PUBLIC  Vulkan::Headers pyvkgame_thirdparty
+  PRIVATE glfw glslang::glslang glslang::glslang-default-resource-limits ${CMAKE_DL_LIBS})
 target_compile_definitions(pyvkgame_core
   PUBLIC  VK_NO_PROTOTYPES
           PYVKGAME_VERSION="${PROJECT_VERSION}"
@@ -52,7 +120,8 @@ if(PYVKGAME_BUILD_PYTHON)
     OUTPUT_STRIP_TRAILING_WHITESPACE OUTPUT_VARIABLE nanobind_ROOT)
   find_package(nanobind CONFIG REQUIRED)
 
-  nanobind_add_module(_core STABLE_ABI NB_STATIC bindings/module.cpp)
+  nanobind_add_module(_core STABLE_ABI NB_STATIC
+    bindings/module.cpp bindings/bind_core.cpp bindings/bind_resources.cpp bindings/bind_renderer.cpp)
   target_link_libraries(_core PRIVATE pyvkgame_core)
   install(TARGETS _core LIBRARY DESTINATION pyvkgame)
 endif()

@@ -1,0 +1,77 @@
+#pragma once
+
+#include <nanobind/nanobind.h>
+
+#include <memory>
+
+#include "core/error.hpp"
+#include "resources/resources.hpp"
+#include "shader/shader.hpp"
+
+namespace pvkpy {
+
+namespace nb = nanobind;
+
+/// Python-side handle objects. They share ownership of the ResourceManager, so they stay
+/// safe after Renderer.close(): every method then raises instead of touching freed memory.
+struct PyTexture {
+    std::shared_ptr<pvk::ResourceManager> rm;
+    pvk::Handle handle;
+    ~PyTexture() { release(); }
+    void release() {
+        if (rm) rm->destroy_texture(handle);
+        rm.reset();
+    }
+    const pvk::TextureInfo& info() const {
+        if (!rm || !rm->alive()) throw pvk::Error("Texture was released (or its renderer closed)");
+        const pvk::TextureInfo* i = rm->texture_info(handle);
+        if (i == nullptr) throw pvk::Error("Texture was released");
+        return *i;
+    }
+};
+
+struct PyBuffer {
+    std::shared_ptr<pvk::ResourceManager> rm;
+    pvk::Handle handle;
+    ~PyBuffer() { release(); }
+    void release() {
+        if (rm) rm->destroy_buffer(handle);
+        rm.reset();
+    }
+    const pvk::GpuBuffer& get() const {
+        if (!rm || !rm->alive()) throw pvk::Error("Buffer was released (or its renderer closed)");
+        const pvk::GpuBuffer* b = rm->buffer(handle);
+        if (b == nullptr) throw pvk::Error("Buffer was released");
+        return *b;
+    }
+};
+
+struct PyPipeline {
+    std::shared_ptr<pvk::ResourceManager> rm;
+    pvk::Handle handle;
+    ~PyPipeline() { release(); }
+    void release() {
+        if (rm) rm->destroy_pipeline(handle);
+        rm.reset();
+    }
+    const pvk::Pipeline& get() const {
+        if (!rm || !rm->alive()) throw pvk::Error("Pipeline was released (or its renderer closed)");
+        const pvk::Pipeline* p = rm->pipeline(handle);
+        if (p == nullptr) throw pvk::Error("Pipeline was released");
+        return *p;
+    }
+};
+
+struct PyShader {
+    std::shared_ptr<pvk::ShaderModule> module;
+};
+
+/// Pack push constants: raw bytes-like objects are copied; dicts are packed by member name
+/// using the pipeline's reflection.
+std::vector<std::uint8_t> pack_push_constants(const pvk::Pipeline& pipeline, nb::handle value);
+
+void bind_core(nb::module_& m);
+void bind_resources(nb::module_& m);
+void bind_renderer(nb::module_& m);
+
+}  // namespace pvkpy

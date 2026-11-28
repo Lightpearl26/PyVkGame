@@ -46,6 +46,9 @@ public:
     [[nodiscard]] std::uint32_t image_count() const noexcept {
         return static_cast<std::uint32_t>(images_.size());
     }
+    [[nodiscard]] bool can_capture() const noexcept {
+        return (usage_ & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+    }
     [[nodiscard]] VkImage image(std::uint32_t i) const { return images_.at(i); }
     [[nodiscard]] VkImageView view(std::uint32_t i) const { return views_.at(i); }
 
@@ -58,6 +61,7 @@ private:
     VkSurfaceFormatKHR format_{};
     VkExtent2D extent_{};
     VkPresentModeKHR present_mode_ = VK_PRESENT_MODE_FIFO_KHR;
+    VkImageUsageFlags usage_ = 0;
     std::vector<VkImage> images_;
     std::vector<VkImageView> views_;
 };

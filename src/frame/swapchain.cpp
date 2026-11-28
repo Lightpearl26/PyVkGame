@@ -112,6 +112,8 @@ void Swapchain::create(std::uint32_t fb_width, std::uint32_t fb_height, bool vsy
     VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     if (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)
         usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;  // for the final scaling blit (M3)
+    if (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
+        usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;  // frame capture
 
     VkSwapchainCreateInfoKHR create{};
     create.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
@@ -122,6 +124,7 @@ void Swapchain::create(std::uint32_t fb_width, std::uint32_t fb_height, bool vsy
     create.imageExtent = extent_;
     create.imageArrayLayers = 1;
     create.imageUsage = usage;
+    usage_ = usage;
     create.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     create.preTransform = caps.currentTransform;
     create.compositeAlpha = alpha;

@@ -449,7 +449,6 @@ cmake/      dependency pins
 examples/   runnable demos
 python/     pyvkgame package: native bindings + actions.py, app.py, atlas.py, sprites.py, keys.py
 tools/      helper scripts (test_gui.sh/.bat, run_checks.py, check_shader_compilers.py)
-CLAUDE.md   project context and working rules for Claude Code sessions
 ```
 
 Native core modules:

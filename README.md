@@ -80,6 +80,8 @@ directly when you want your own loop.
 
 Demos (each accepts `--frames N` to quit automatically):
 
+- `python examples/overload/main.py`: **Overload**, a neon bullet-hell built as a stress test. Endless waves load every system at once: numpy-simulated bullets (two sprites each), GPU particles moved by a compute shader, lights with ray-traced shadows cast by every enemy and rock (the ray scene is rebuilt every frame), a trail feedback loop between two render targets, damage numbers and a post chain. Page Up/Down raise the overdrive (a load multiplier), F3 shows the timings. `--stress [DIM ...]` turns it into a benchmark: the game plays itself, a ladder raises one load at a time (`sprites`, `raw_sprites`, `particles`, `draw_calls`, `text`, `lights`, `occluders`, `targets`, `effects`, `churn`) until the frame rate drops under `--threshold` (60 FPS), capacity probes (`textures`, `glyphs`, `buffer`) look for the hard limits, and a report lands in `reports/overload/<date>/` (Markdown and JSON). See [Stress test results](#stress-test-results-overload).
+
 - `python examples/lights2d.py`: 2D lights with soft ray-traced shadows in a small dungeon; the mouse carries a light (needs ray queries).
 - `python examples/effects.py`: a compute-shader game of life drawn under moving sprites, then colour grading and a CRT effect. Shaders hot-reload: edit `examples/shaders/*.frag` or `life.comp` while it runs.
 - `python examples/square.py`: the prototype's square demo on `App`. Move with keyboard, gamepad (analog) or mouse; it also shows text input and the last device used.
@@ -647,7 +649,39 @@ compiled to SPIR-V at build time and embedded, along with `shaders/include/pyvkg
 | M6 ✅ | Ray queries (acceleration structures, 2D shadows and line of sight); optional NVIDIA Streamline module: Reflex + DLSS Super Resolution |
 | Later | Per-sprite motion vectors for DLSS; HUD drawn after upscaling; the audio library, then the game (Heritage of Alkya) |
 
+## Stress test results (Overload)
+
+`python examples/overload/main.py --stress` on Windows 11, RTX 5060 Ti (driver 610.88), Python
+3.13, Release build, 1920×1080 canvas, MAILBOX, 60 FPS threshold, 120 measured frames per
+level. "Highest level" is the last one at 60 FPS or more, with the game itself running
+underneath (wave 3, ~20 enemies, lighting, trails, post chain).
+
+| Load | Highest level ≥ 60 FPS | What limits it |
+|------|------------------------|----------------|
+| Bullets simulated in numpy (2 sprites each) | 100,000 (69 FPS) | Python/numpy game logic (13 ms); engine submit only 1.5 ms |
+| Static sprite array (`draw_sprites`) | 1,000,000 (66 FPS) | Two CPU copies of 64 B per sprite: `draw_sprites` (9.4 ms) then the upload in `end_frame` (5.7 ms). The GPU is idle. |
+| GPU particles (compute + instanced draw) | 250,000 (123 FPS); 500,000 gives 67 FPS | GPU memory bandwidth: `create_buffer` memory lives in system RAM (see below) |
+| Draw calls (blend mode switches) | 16,384 (77 FPS) | ~0.3 µs of recording plus ~0.45 µs of Python per draw |
+| `draw_text` calls | 10,000 (97 FPS) | Python call overhead, ~1 µs per call |
+| Lights with a ray-query shadow test per pixel | 1,024 (120 FPS) | GPU (the example shader loops over every light, with no culling) |
+| Ray-scene instances rebuilt each frame | 4,096 (125 FPS) | `RayScene.set_instances` converts Python tuples: 1.3 µs per instance; the TLAS build itself takes ~3 ms for 65,536 |
+| Fullscreen render-target passes | 512 (62 FPS) | GPU, ~26 µs per 1080p blur pass |
+| Post effects | 512 (100 FPS) | GPU, ~15 µs per pass |
+| Textures created + released per frame | 2,048 (112 FPS) | Python, ~3.7 µs per create/draw/release |
+
+Capacity probes:
+
+- **Bindless textures**: 16,384 live textures. All of them are drawn in a single sprite run (no extra draw call). Released slots come back after 3 frames.
+- **Glyph atlas**: 2,730 CJK glyphs at 64 px fill the 4096×4096 atlas, then `Font atlas is full`.
+- **Buffers**: a single 4 GiB `create_buffer` works (64 MiB to 4 GiB, read back correctly).
+
 ## Known issues
+
+- **`create_buffer` memory is slow for the GPU.** Buffers use `MemoryUsage::Shared` (`HOST_ACCESS_RANDOM`), and VMA puts them in cached system RAM. A compute shader that reads and writes 32 B per element reaches 2.4 GB/s on an RTX 5060 Ti, against 420 GB/s for the same work on a storage texture: 180× slower. GPU particle systems, or anything the GPU keeps rewriting, should use storage textures until a device-local buffer option exists.
+- `draw_sprites` copies the array twice per frame (into the batch, then into the mapped buffer at `end_frame`), and there is no way to keep a static sprite array on the GPU. About 15 ms per million sprites.
+- `RayScene.set_instances` only takes Python objects (one tuple per instance, ~1.3 µs each). There is no numpy path for thousands of moving occluders.
+- A font atlas is a single 4096×4096 page with no eviction: a large CJK font at 64 px holds about 2,700 glyphs.
+- A released texture keeps its bindless slot until the GPU is done with it (2–3 frames). Heavy texture churn can raise `Too many textures (limit 16384)` while fewer textures are live.
 
 - GitHub Actions doesn't run at the moment (the account is locked for billing), so CI results are unavailable. Everything is tested locally.
 - Ray queries: triangle geometry only (no AABB/procedural primitives), scenes are fully rebuilt when their instances change (no refit), and scenes are reachable from GLSL only (`pyvkgame_rt.glsl`): Slang and HLSL have no tested way yet to turn a `uint64_t` address into an acceleration structure. Tested on an RTX 5060 Ti; GPUs without ray queries (llvmpipe in the Linux VM) skip those tests.

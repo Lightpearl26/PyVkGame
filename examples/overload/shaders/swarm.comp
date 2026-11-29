@@ -1,0 +1,86 @@
+#version 460
+// Overload: GPU particles. Two populations share one buffer:
+//   * [0, ring_size): burst particles (explosions), spawned from "bursts" that Python
+//     writes (one burst buffer per frame in flight); a burst claims a range of the ring.
+//   * [ring_size, ring_size + ambient): the ambient swarm, which never dies and orbits
+//     the player. Its size is what the "particles" stress ladder raises.
+// Only the GPU writes particles: Python never touches the particle buffer after creation.
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256) in;
+
+struct Particle {
+    vec4 pos_vel;  // x, y, vx, vy
+    vec4 info;     // life left, max life, packed colour (uint bits), size
+};
+layout(buffer_reference, std430) buffer Particles { Particle p[]; };
+
+struct Burst {
+    vec4 pos_speed;  // x, y, speed, size
+    uvec4 info;      // first slot, count, packed colour, seed
+};
+layout(buffer_reference, std430) readonly buffer Bursts { Burst b[]; };
+
+layout(push_constant) uniform Push {
+    Particles particles;
+    Bursts bursts;
+    uint burst_count;
+    uint ring_size;
+    uint ambient;
+    float dt;
+    float time;
+    vec2 attractor;
+} pc;
+
+float hash(uint x) {
+    x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+    return float(x) / 4294967295.0;
+}
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.ring_size + pc.ambient) return;
+
+    if (i >= pc.ring_size) {  // ambient swarm
+        // Each particle orbits the player on its own ellipse (radius and speed come from
+        // its index), so the swarm stays spread over the whole screen: no pile-up of
+        // millions of additive quads on the same few pixels.
+        Particle q = pc.particles.p[i];
+        const float r = 50.0 + hash(i * 3u + 1u) * 950.0;
+        const float w = (0.1 + hash(i * 5u) * 0.5) * (hash(i * 7u) < 0.5 ? -1.0 : 1.0) * 300.0 / r;
+        const float a = hash(i * 3u) * 6.2831853 + w * pc.time;
+        const vec2 target = pc.attractor + vec2(cos(a) * 1.5, sin(a)) * r;
+        if (q.info.y == 0.0) {  // first use: the buffer starts zeroed
+            const uint hue = uint(hash(i * 3u + 2u) * 3.0);
+            const uint c = hue == 0u ? 0x5040b0ffu : (hue == 1u ? 0x50c040ffu : 0x50ffe040u);
+            q.info = vec4(1.0, 1.0, uintBitsToFloat(c), 1.5 + hash(i) * 1.5);
+            q.pos_vel.xy = target;
+        }
+        const vec2 pos = mix(q.pos_vel.xy, target, 1.0 - exp(-4.0 * pc.dt));
+        q.pos_vel = vec4(pos, (pos - q.pos_vel.xy) / max(pc.dt, 1e-4));
+        pc.particles.p[i] = q;
+        return;
+    }
+
+    // Burst ring: does a burst of this frame claim slot i?
+    for (uint k = 0u; k < pc.burst_count; ++k) {
+        const Burst b = pc.bursts.b[k];
+        const uint rel = (i + pc.ring_size - b.info.x) % pc.ring_size;
+        if (rel < b.info.y) {
+            const uint seed = b.info.w + rel * 7u;
+            const float a = hash(seed) * 6.2831853;
+            const float s = b.pos_speed.z * (0.2 + 0.8 * hash(seed + 1u));
+            const float life = 0.35 + 0.9 * hash(seed + 2u);
+            pc.particles.p[i].pos_vel = vec4(b.pos_speed.xy, cos(a) * s, sin(a) * s);
+            pc.particles.p[i].info = vec4(life, life, uintBitsToFloat(b.info.z),
+                                          b.pos_speed.w * (0.5 + hash(seed + 3u)));
+            return;
+        }
+    }
+    Particle q = pc.particles.p[i];
+    if (q.info.x <= 0.0) return;  // dead slots are never written
+    vec2 vel = q.pos_vel.zw * (1.0 - 2.2 * pc.dt);
+    q.pos_vel = vec4(q.pos_vel.xy + vel * pc.dt, vel);
+    q.info.x -= pc.dt;
+    pc.particles.p[i] = q;
+}

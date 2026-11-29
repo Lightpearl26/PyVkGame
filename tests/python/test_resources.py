@@ -65,7 +65,7 @@ def split_image():
 
 
 def test_builtin_textures_and_limits(renderer):
-    assert renderer.texture_count == 2
+    assert renderer.texture_count == 3  # white, missing, and the canvas
     assert renderer.max_textures >= 1024
     assert pv.WHITE_TEXTURE == 0 and pv.MISSING_TEXTURE == 1
 
@@ -102,7 +102,8 @@ def test_empty_texture_is_transparent(window, renderer, tint_pipeline):
     renderer.clear_color = (1, 1, 1)
     push = {"tint": (1, 1, 1, 1), "tex": tex, "samp": NEAREST}
     cap = frame(window, renderer, lambda: renderer.draw(tint_pipeline, push=push), capture=True)
-    assert tuple(cap[0, 0]) == (0, 0, 0, 0)  # BlendMode.NONE writes the transparent texel
+    # BlendMode.NONE writes the transparent texel into the canvas; the window shows it opaque.
+    assert tuple(cap[0, 0]) == (0, 0, 0, 255)
 
 
 def test_load_texture_from_file(window, renderer, tint_pipeline, tmp_path):
@@ -122,12 +123,13 @@ def test_load_texture_from_file(window, renderer, tint_pipeline, tmp_path):
 
 
 def test_release_is_deferred_until_gpu_is_done(window, renderer):
+    baseline = renderer.texture_count
     tex = renderer.create_texture(split_image())
     frame(window, renderer)
     before = renderer.pending_deletions  # staging buffers of this frame's uploads
     tex.release()
     assert not tex.valid
-    assert renderer.texture_count == 2
+    assert renderer.texture_count == baseline
     assert renderer.pending_deletions == before + 1
     for _ in range(3):
         frame(window, renderer)
@@ -138,10 +140,11 @@ def test_release_is_deferred_until_gpu_is_done(window, renderer):
 
 
 def test_garbage_collected_texture_is_freed(window, renderer):
+    baseline = renderer.texture_count
     renderer.create_texture(split_image())  # dropped immediately
     for _ in range(3):
         frame(window, renderer)
-    assert renderer.texture_count == 2
+    assert renderer.texture_count == baseline
     assert renderer.pending_deletions == 0
 
 

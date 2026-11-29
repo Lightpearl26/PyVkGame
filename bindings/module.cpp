@@ -22,5 +22,7 @@ NB_MODULE(_core, m) {
 
     pvkpy::bind_core(m);
     pvkpy::bind_resources(m);
+    pvkpy::bind_2d(m);
     pvkpy::bind_renderer(m);
+    pvkpy::bind_color_helpers(m);
 }

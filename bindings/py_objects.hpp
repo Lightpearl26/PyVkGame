@@ -4,6 +4,8 @@
 
 #include <memory>
 
+#include "frame/renderer.hpp"
+
 #include "core/error.hpp"
 #include "resources/resources.hpp"
 #include "shader/shader.hpp"
@@ -68,10 +70,14 @@ struct PyShader {
 
 /// Pack push constants: raw bytes-like objects are copied; dicts are packed by member name
 /// using the pipeline's reflection.
+void bind_renderer_2d(nb::class_<pvk::Renderer>& cls);
+
 std::vector<std::uint8_t> pack_push_constants(const pvk::Pipeline& pipeline, nb::handle value);
 
 void bind_core(nb::module_& m);
 void bind_resources(nb::module_& m);
 void bind_renderer(nb::module_& m);
+void bind_2d(nb::module_& m);
+void bind_color_helpers(nb::module_& m);
 
 }  // namespace pvkpy

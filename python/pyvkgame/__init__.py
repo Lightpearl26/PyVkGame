@@ -6,14 +6,18 @@ from ._core import (
     WHITE_TEXTURE,
     BlendMode,
     Buffer,
+    Camera,
     DeviceInfo,
     Filter,
+    Font,
     Pipeline,
     ProbeResult,
     PyVkGameError,
     Renderer,
+    ScaleMode,
     Shader,
     ShaderStage,
+    TextAlign,
     Texture,
     Topology,
     Window,
@@ -21,14 +25,28 @@ from ._core import (
     Wrap,
     build_type,
     format_version,
+    pack_color,
     probe_vulkan,
     sampler_index,
+    sprite_sampler,
 )
 from ._core import version as _core_version
+from .atlas import Atlas, Region
+from .sprites import SPRITE_DTYPE, sprite_array
 
 __version__ = _core_version()
 
 __all__ = [
+    "SPRITE_DTYPE",
+    "Atlas",
+    "Camera",
+    "Font",
+    "Region",
+    "ScaleMode",
+    "TextAlign",
+    "pack_color",
+    "sprite_array",
+    "sprite_sampler",
     "MISSING_TEXTURE",
     "WHITE_TEXTURE",
     "BlendMode",

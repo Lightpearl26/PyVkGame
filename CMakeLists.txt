@@ -34,14 +34,18 @@ function(pvk_embed_text input symbol header)
   set(PVK_EMBEDDED_HEADERS ${PVK_EMBEDDED_HEADERS} ${PVK_EMBED_DIR}/${header} PARENT_SCOPE)
 endfunction()
 
+file(GLOB PVK_SHADER_INCLUDES CONFIGURE_DEPENDS
+     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/include/*.glsl ${CMAKE_CURRENT_SOURCE_DIR}/shaders/builtin/*.glsl)
+
 function(pvk_embed_shader input symbol header)
   get_filename_component(name ${input} NAME)
   set(spv ${PVK_GEN_DIR}/${name}.spv)
   add_custom_command(
     OUTPUT ${spv}
     COMMAND $<TARGET_FILE:glslang-standalone> -V --target-env vulkan1.3
-            -I${CMAKE_CURRENT_SOURCE_DIR}/shaders/include -o ${spv} ${input}
-    DEPENDS ${input} glslang-standalone
+            -I${CMAKE_CURRENT_SOURCE_DIR}/shaders/include -I${CMAKE_CURRENT_SOURCE_DIR}/shaders/builtin
+            -o ${spv} ${input}
+    DEPENDS ${input} glslang-standalone ${PVK_SHADER_INCLUDES}
     VERBATIM)
   add_custom_command(
     OUTPUT ${PVK_EMBED_DIR}/${header}
@@ -54,6 +58,9 @@ endfunction()
 
 pvk_embed_text(${CMAKE_CURRENT_SOURCE_DIR}/shaders/include/pyvkgame.glsl kPyvkgameGlsl pyvkgame_glsl.hpp)
 pvk_embed_shader(${CMAKE_CURRENT_SOURCE_DIR}/shaders/builtin/fullscreen.vert kFullscreenVertSpirv fullscreen_vert.hpp)
+pvk_embed_shader(${CMAKE_CURRENT_SOURCE_DIR}/shaders/builtin/sprite.vert kSpriteVertSpirv sprite_vert.hpp)
+pvk_embed_shader(${CMAKE_CURRENT_SOURCE_DIR}/shaders/builtin/sprite.frag kSpriteFragSpirv sprite_frag.hpp)
+pvk_embed_shader(${CMAKE_CURRENT_SOURCE_DIR}/shaders/builtin/present.frag kPresentFragSpirv present_frag.hpp)
 add_custom_target(pyvkgame_embedded DEPENDS ${PVK_EMBEDDED_HEADERS})
 
 # ---------------------------------------------------------------- third-party units
@@ -86,6 +93,9 @@ add_library(pyvkgame_core STATIC
   src/shader/glslang_compiler.cpp
   src/shader/shader_system.cpp
   src/pipeline/pipeline.cpp
+  src/render2d/scaling.cpp
+  src/render2d/sprite_batch.cpp
+  src/render2d/font.cpp
   src/frame/swapchain.cpp
   src/frame/renderer.cpp
   ${volk_SOURCE_DIR}/volk.c
@@ -98,7 +108,7 @@ target_include_directories(pyvkgame_core
 )
 target_link_libraries(pyvkgame_core
   PUBLIC  Vulkan::Headers pyvkgame_thirdparty
-  PRIVATE glfw glslang::glslang glslang::glslang-default-resource-limits ${CMAKE_DL_LIBS})
+  PRIVATE glfw glslang::glslang glslang::glslang-default-resource-limits freetype ${CMAKE_DL_LIBS})
 target_compile_definitions(pyvkgame_core
   PUBLIC  VK_NO_PROTOTYPES
           PYVKGAME_VERSION="${PROJECT_VERSION}"
@@ -121,9 +131,17 @@ if(PYVKGAME_BUILD_PYTHON)
   find_package(nanobind CONFIG REQUIRED)
 
   nanobind_add_module(_core STABLE_ABI NB_STATIC
-    bindings/module.cpp bindings/bind_core.cpp bindings/bind_resources.cpp bindings/bind_renderer.cpp)
+    bindings/module.cpp bindings/bind_core.cpp bindings/bind_resources.cpp bindings/bind_renderer.cpp bindings/bind_2d.cpp)
   target_link_libraries(_core PRIVATE pyvkgame_core)
   install(TARGETS _core LIBRARY DESTINATION pyvkgame)
+
+  # Type stubs for editors and type checkers, generated from the compiled module.
+  nanobind_add_stub(_core_stub
+    MODULE _core
+    OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/_core.pyi
+    PYTHON_PATH $<TARGET_FILE_DIR:_core>
+    DEPENDS _core)
+  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/_core.pyi DESTINATION pyvkgame)
 endif()
 
 # ---------------------------------------------------------------- tests

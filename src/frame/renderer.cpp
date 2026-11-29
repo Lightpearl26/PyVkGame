@@ -6,13 +6,17 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 #include "core/error.hpp"
 #include "embedded/fullscreen_vert.hpp"
+#include "embedded/present_frag.hpp"
+#include "embedded/sprite_frag.hpp"
+#include "embedded/sprite_vert.hpp"
 #include "frame/swapchain.hpp"
 #include "memory/gpu.hpp"
 #include "platform/window.hpp"
-#include "resources/resources.hpp"
+#include "render2d/sprite_batch.hpp"
 #include "shader/shader.hpp"
 
 namespace pvk {
@@ -74,14 +78,34 @@ std::filesystem::path pipeline_cache_path(const std::filesystem::path& dir, cons
     return dir / name;
 }
 
+template <std::size_t N>
+std::vector<std::uint32_t> words(const std::uint32_t (&data)[N]) {
+    return {std::begin(data), std::end(data)};
+}
+
+VkClearValue clear_value(const Color& c, bool srgb_target) {
+    auto enc = [srgb_target](float v) { return srgb_target ? srgb_to_linear(v) : v; };
+    VkClearValue v{};
+    v.color = {{enc(c.r), enc(c.g), enc(c.b), c.a}};
+    return v;
+}
+
 }  // namespace
 
 float srgb_to_linear(float c) noexcept {
     return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
 }
 
+// ---------------------------------------------------------------- lifetime
+
 Renderer::Renderer(Window& window, const RendererConfig& config)
-    : window_(window), vsync_(config.vsync) {
+    : window_(window),
+      logical_size_(config.logical_size),
+      scale_mode_(config.scale_mode),
+      scale_filter_(config.scale_filter),
+      vsync_(config.vsync) {
+    if (logical_size_ && (logical_size_->first == 0 || logical_size_->second == 0))
+        throw Error("logical_size must be at least 1×1");
     context_ = std::make_unique<Context>(window_, config.context);
     try {
         const std::filesystem::path cache_dir =
@@ -90,11 +114,14 @@ Renderer::Renderer(Window& window, const RendererConfig& config)
         resources_ = std::make_shared<ResourceManager>(
             *gpu_, pipeline_cache_path(cache_dir, context_->device_info()));
         shaders_ = std::make_unique<ShaderSystem>(cache_dir);
+        sprite_buffers_ = std::make_unique<SpriteBuffers<kFramesInFlight>>(*gpu_);
         const auto [w, h] = window_.framebuffer_size();
         swapchain_ = std::make_unique<Swapchain>(*context_, static_cast<std::uint32_t>(w),
                                                  static_cast<std::uint32_t>(h), vsync_);
         create_frames();
         create_present_semaphores();
+        ensure_builtin_pipelines();
+        ensure_canvas();
     } catch (...) {
         close();
         throw;
@@ -110,6 +137,8 @@ void Renderer::close() {
     destroy_frames();
     swapchain_.reset();
     commands_.clear();
+    sprites_.clear();
+    sprite_buffers_.reset();
     fullscreen_vs_.reset();
     shaders_.reset();
     if (resources_) resources_->shutdown();  // Python objects may still hold the (dead) manager
@@ -138,12 +167,50 @@ ShaderSystem& Renderer::shaders() const {
 
 const ShaderModule& Renderer::fullscreen_vertex_shader() {
     if (!fullscreen_vs_) {
-        std::vector<std::uint32_t> words(std::begin(kFullscreenVertSpirv),
-                                         std::end(kFullscreenVertSpirv));
         fullscreen_vs_ = std::make_unique<ShaderModule>(
-            shaders().from_spirv(std::move(words), "<builtin>/fullscreen.vert"));
+            shaders().from_spirv(words(kFullscreenVertSpirv), "<builtin>/fullscreen.vert"));
     }
     return *fullscreen_vs_;
+}
+
+void Renderer::ensure_builtin_pipelines() {
+    if (sprite_pipelines_[0].is_null()) {
+        const ShaderModule vs = shaders_->from_spirv(words(kSpriteVertSpirv), "<builtin>/sprite.vert");
+        const ShaderModule fs = shaders_->from_spirv(words(kSpriteFragSpirv), "<builtin>/sprite.frag");
+        for (BlendMode blend : {BlendMode::None, BlendMode::Alpha, BlendMode::Premultiplied,
+                                BlendMode::Additive, BlendMode::Multiply}) {
+            GraphicsPipelineDesc desc;
+            desc.vertex = &vs;
+            desc.fragment = &fs;
+            desc.color_format = kTargetFormat;
+            desc.blend = blend;
+            sprite_pipelines_[static_cast<std::size_t>(blend)] =
+                resources_->create_graphics_pipeline(desc, "<builtin>/sprite");
+        }
+    }
+    if (present_format_ != swapchain_->format()) {
+        if (!present_pipeline_.is_null()) resources_->destroy_pipeline(present_pipeline_);
+        const ShaderModule fs =
+            shaders_->from_spirv(words(kPresentFragSpirv), "<builtin>/present.frag");
+        GraphicsPipelineDesc desc;
+        desc.vertex = &fullscreen_vertex_shader();
+        desc.fragment = &fs;
+        desc.color_format = swapchain_->format();
+        desc.blend = BlendMode::None;
+        present_pipeline_ = resources_->create_graphics_pipeline(desc, "<builtin>/present");
+        present_format_ = swapchain_->format();
+    }
+}
+
+void Renderer::ensure_canvas() {
+    const auto [w, h] = logical_size();
+    if (w == 0 || h == 0) return;
+    if (!canvas_.is_null()) {
+        const TextureInfo* info = resources_->texture_info(canvas_);
+        if (info && info->width == w && info->height == h) return;
+        resources_->destroy_texture(canvas_);
+    }
+    canvas_ = resources_->create_render_target(w, h);
 }
 
 void Renderer::create_frames() {
@@ -201,6 +268,8 @@ void Renderer::destroy_present_semaphores() noexcept {
     render_finished_.clear();
 }
 
+// ---------------------------------------------------------------- settings and queries
+
 void Renderer::set_vsync(bool vsync) noexcept {
     if (vsync != vsync_) {
         vsync_ = vsync;
@@ -212,6 +281,34 @@ void Renderer::wait_idle() {
     if (!gpu_) return;
     context_->wait_idle();
     gpu_->collect();
+}
+
+std::pair<std::uint32_t, std::uint32_t> Renderer::logical_size() const noexcept {
+    if (logical_size_) return *logical_size_;
+    if (swapchain_) return {swapchain_->extent().width, swapchain_->extent().height};
+    return {0, 0};
+}
+
+void Renderer::set_logical_size(std::optional<std::pair<std::uint32_t, std::uint32_t>> size) {
+    if (size && (size->first == 0 || size->second == 0))
+        throw Error("logical_size must be at least 1×1");
+    if (in_frame_) throw Error("Change the logical size outside begin_frame()/end_frame()");
+    logical_size_ = size;
+    if (resources_) ensure_canvas();
+}
+
+Viewport Renderer::viewport() const noexcept {
+    const auto [lw, lh] = logical_size();
+    const VkExtent2D e = swapchain_extent();
+    return compute_viewport(lw, lh, e.width, e.height, scale_mode_);
+}
+
+std::pair<float, float> Renderer::window_to_logical(float x, float y) const {
+    const auto [ww, wh] = window_.size();
+    const auto [fw, fh] = window_.framebuffer_size();
+    const float sx = ww > 0 ? float(fw) / float(ww) : 1.0f;  // HiDPI: screen units → pixels
+    const float sy = wh > 0 ? float(fh) / float(wh) : 1.0f;
+    return framebuffer_to_logical(viewport(), x * sx, y * sy);
 }
 
 VkExtent2D Renderer::swapchain_extent() const noexcept {
@@ -241,6 +338,7 @@ void Renderer::rebuild_swapchain() {
         check(vkCreateSemaphore(context_->device(), &sem, nullptr, &f.image_available),
               "vkCreateSemaphore");
     }
+    ensure_builtin_pipelines();  // the swapchain format may have changed
     needs_rebuild_ = false;
     ++rebuilds_;
 }
@@ -258,9 +356,12 @@ bool Renderer::ensure_swapchain() {
     return true;
 }
 
+// ---------------------------------------------------------------- command submission
+
 void Renderer::require_frame(const char* what) const {
     if (!context_) throw Error("Renderer is closed");
-    if (!in_frame_) throw Error(std::string(what) + " must be called between begin_frame() and end_frame()");
+    if (!in_frame_)
+        throw Error(std::string(what) + " must be called between begin_frame() and end_frame()");
 }
 
 Renderer::Command Renderer::make_command(Handle pipeline, bool compute,
@@ -274,20 +375,43 @@ Renderer::Command Renderer::make_command(Handle pipeline, bool compute,
     if (push.size() > kPushConstantSize)
         throw Error("Push constants are limited to 128 bytes (got " + std::to_string(push.size()) + ")");
     Command c;
-    c.compute = compute;
-    c.pipeline = pipeline;
+    c.kind = compute ? CommandKind::Dispatch : CommandKind::Draw;
+    c.handle = pipeline;
     c.push_size = static_cast<std::uint32_t>(push.size());
     if (!push.empty()) std::memcpy(c.push.data(), push.data(), push.size());
     return c;
+}
+
+void Renderer::set_target(Handle target) {
+    require_frame("set_target()");
+    if (!target.is_null()) {
+        const TextureInfo* info = resources_->texture_info(target);
+        if (info == nullptr) throw Error("Render target was released");
+        if (!info->render_target) throw Error("This texture is not a render target");
+    }
+    if (target == target_) return;
+    target_ = target;
+    Command c;
+    c.kind = CommandKind::SetTarget;
+    c.handle = target;
+    commands_.push_back(c);
+}
+
+void Renderer::clear_target(const Color& color) {
+    require_frame("clear()");
+    Command c;
+    c.kind = CommandKind::Clear;
+    c.color = color;
+    commands_.push_back(c);
 }
 
 void Renderer::draw(Handle pipeline, std::uint32_t vertex_count, std::uint32_t instance_count,
                     std::uint32_t first_vertex, std::span<const std::uint8_t> push_constants) {
     require_frame("draw()");
     Command c = make_command(pipeline, false, push_constants);
-    const Pipeline* p = resources_->pipeline(pipeline);
-    if (p->color_format != swapchain_->format()) {
-        throw Error("Pipeline '" + p->name + "' targets a different colour format than the window");
+    if (resources_->pipeline(pipeline)->color_format != kTargetFormat) {
+        throw Error("Pipeline '" + resources_->pipeline(pipeline)->name +
+                    "' was not built for render targets");
     }
     c.counts = {vertex_count, instance_count, first_vertex};
     commands_.push_back(c);
@@ -301,26 +425,63 @@ void Renderer::dispatch(Handle pipeline, std::uint32_t x, std::uint32_t y, std::
     commands_.push_back(c);
 }
 
-void Renderer::record_commands(VkCommandBuffer cmd, bool graphics) {
-    const VkPipelineBindPoint bind_point =
-        graphics ? VK_PIPELINE_BIND_POINT_GRAPHICS : VK_PIPELINE_BIND_POINT_COMPUTE;
-    VkPipeline bound = VK_NULL_HANDLE;
-    for (const Command& c : commands_) {
-        if (c.compute == graphics) continue;
-        const Pipeline* p = resources_->pipeline(c.pipeline);
-        if (p == nullptr) continue;  // destroyed after being queued: skip
-        if (p->handle != bound) {
-            vkCmdBindPipeline(cmd, bind_point, p->handle);
-            bound = p->handle;
+SpriteInstance* Renderer::push_sprites(std::size_t count) {
+    require_frame("Drawing");
+    const std::size_t first = sprites_.size();
+    if (first + count > std::numeric_limits<std::uint32_t>::max()) throw Error("Too many sprites");
+    // Extend the previous run when nothing changed, so consecutive sprites share a draw call.
+    if (!commands_.empty()) {
+        Command& last = commands_.back();
+        if (last.kind == CommandKind::Sprites && last.blend == sprite_blend_ &&
+            last.camera == camera_ && last.first_sprite + last.sprite_count == first) {
+            last.sprite_count += static_cast<std::uint32_t>(count);
+            sprites_.resize(first + count);
+            return sprites_.data() + first;
         }
-        if (c.push_size > 0) {
-            vkCmdPushConstants(cmd, resources_->pipeline_layout(), VK_SHADER_STAGE_ALL, 0,
-                               c.push_size, c.push.data());
-        }
-        if (graphics) vkCmdDraw(cmd, c.counts[0], c.counts[1], c.counts[2], 0);
-        else vkCmdDispatch(cmd, c.counts[0], c.counts[1], c.counts[2]);
     }
+    Command c;
+    c.kind = CommandKind::Sprites;
+    c.first_sprite = static_cast<std::uint32_t>(first);
+    c.sprite_count = static_cast<std::uint32_t>(count);
+    c.blend = sprite_blend_;
+    c.camera = camera_;
+    commands_.push_back(c);
+    sprites_.resize(first + count);
+    return sprites_.data() + first;
 }
+
+std::pair<float, float> Renderer::draw_text(Font& font, std::u32string_view text, float x, float y,
+                                            const TextOptions& options, std::uint32_t color) {
+    require_frame("draw_text()");
+    const TextLayout layout = font.layout(text, options);
+    font.flush();
+    if (!layout.glyphs.empty()) {
+        const TextureInfo* atlas = resources_->texture_info(font.texture());
+        if (atlas == nullptr) throw Error("Font was released");
+        SpriteInstance* out = push_sprites(layout.glyphs.size());
+        const std::uint32_t sampler = sampler_shape(sampler_index(Filter::Linear, Wrap::Clamp),
+                                                    SpriteShape::Texture);
+        const float ox = std::round(x), oy = std::round(y);
+        for (const PlacedGlyph& g : layout.glyphs) {
+            SpriteInstance& s = *out++;
+            s = SpriteInstance{};
+            s.pos[0] = ox + g.x;
+            s.pos[1] = oy + g.y;
+            s.size[0] = g.w;
+            s.size[1] = g.h;
+            s.uv[0] = g.u0;
+            s.uv[1] = g.v0;
+            s.uv[2] = g.u1;
+            s.uv[3] = g.v1;
+            s.color = color;
+            s.texture = atlas->index;
+            s.sampler_shape = sampler;
+        }
+    }
+    return {layout.width, layout.height};
+}
+
+// ---------------------------------------------------------------- frame
 
 bool Renderer::begin_frame() {
     if (!context_) throw Error("Renderer is closed");
@@ -346,9 +507,205 @@ bool Renderer::begin_frame() {
 
     check(vkResetFences(device, 1, &f.in_flight), "vkResetFences");
     check(vkResetCommandPool(device, f.pool, 0), "vkResetCommandPool");
+    ensure_canvas();
     commands_.clear();
+    sprites_.clear();
+    target_ = Handle{};
+    camera_ = Camera{};
     in_frame_ = true;
     return true;
+}
+
+void Renderer::record_compute(VkCommandBuffer cmd) {
+    const bool has_compute = std::any_of(commands_.begin(), commands_.end(), [](const Command& c) {
+        return c.kind == CommandKind::Dispatch;
+    });
+    if (!has_compute) return;
+    VkDescriptorSet set = resources_->descriptor_set();
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, resources_->pipeline_layout(), 0, 1,
+                            &set, 0, nullptr);
+    VkPipeline bound = VK_NULL_HANDLE;
+    for (const Command& c : commands_) {
+        if (c.kind != CommandKind::Dispatch) continue;
+        const Pipeline* p = resources_->pipeline(c.handle);
+        if (p == nullptr) continue;
+        if (p->handle != bound) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->handle);
+            bound = p->handle;
+        }
+        if (c.push_size > 0)
+            vkCmdPushConstants(cmd, resources_->pipeline_layout(), VK_SHADER_STAGE_ALL, 0,
+                               c.push_size, c.push.data());
+        vkCmdDispatch(cmd, c.counts[0], c.counts[1], c.counts[2]);
+    }
+    memory_barrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                   VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+}
+
+void Renderer::record_passes(VkCommandBuffer cmd, VkDeviceAddress sprite_address) {
+    VkDescriptorSet set = resources_->descriptor_set();
+    VkPipelineLayout layout = resources_->pipeline_layout();
+
+    Handle current = canvas_;  // the target the next pass renders into
+    bool open = false;
+    bool canvas_cleared = false;
+    VkExtent2D extent{};
+    VkPipeline bound = VK_NULL_HANDLE;
+
+    auto end_pass = [&] {
+        if (!open) return;
+        vkCmdEndRendering(cmd);
+        auto access = resources_->texture_access(current);
+        image_barrier(cmd, access->image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        *access->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        open = false;
+    };
+    auto begin_pass = [&](const Color* clear) {
+        auto access = resources_->texture_access(current);
+        if (!access) throw Error("Render target was released during the frame");
+        image_barrier(cmd, access->image, *access->layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT);
+        *access->layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        extent = {access->info->width, access->info->height};
+
+        Color canvas_clear = clear_color_;
+        const bool first_canvas_use = current == canvas_ && !canvas_cleared;
+        if (current == canvas_) canvas_cleared = true;
+        if (!clear && first_canvas_use) clear = &canvas_clear;
+
+        VkRenderingAttachmentInfo color{};
+        color.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        color.imageView = access->view;
+        color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        color.loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        if (clear) color.clearValue = clear_value(*clear, true);
+        VkRenderingInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        info.renderArea = {{0, 0}, extent};
+        info.layerCount = 1;
+        info.colorAttachmentCount = 1;
+        info.pColorAttachments = &color;
+        vkCmdBeginRendering(cmd, &info);
+
+        const VkViewport vp{0.0f, 0.0f, float(extent.width), float(extent.height), 0.0f, 1.0f};
+        const VkRect2D scissor{{0, 0}, extent};
+        vkCmdSetViewport(cmd, 0, 1, &vp);
+        vkCmdSetScissor(cmd, 0, 1, &scissor);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
+        bound = VK_NULL_HANDLE;
+        open = true;
+        ++stats_.passes;
+    };
+
+    for (const Command& c : commands_) {
+        switch (c.kind) {
+            case CommandKind::Dispatch: break;
+            case CommandKind::SetTarget:
+                end_pass();
+                current = c.handle.is_null() ? canvas_ : c.handle;
+                break;
+            case CommandKind::Clear:
+                end_pass();
+                begin_pass(&c.color);
+                break;
+            case CommandKind::Draw: {
+                const Pipeline* p = resources_->pipeline(c.handle);
+                if (p == nullptr) break;
+                if (!open) begin_pass(nullptr);
+                if (p->handle != bound) {
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->handle);
+                    bound = p->handle;
+                }
+                if (c.push_size > 0)
+                    vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_ALL, 0, c.push_size, c.push.data());
+                vkCmdDraw(cmd, c.counts[0], c.counts[1], c.counts[2], 0);
+                ++stats_.draw_calls;
+                break;
+            }
+            case CommandKind::Sprites: {
+                if (c.sprite_count == 0) break;
+                if (!open) begin_pass(nullptr);
+                const Pipeline* p =
+                    resources_->pipeline(sprite_pipelines_[static_cast<std::size_t>(c.blend)]);
+                if (p->handle != bound) {
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->handle);
+                    bound = p->handle;
+                }
+                SpritePush push{};
+                push.sprites = sprite_address;
+                push.target_size[0] = float(extent.width);
+                push.target_size[1] = float(extent.height);
+                push.camera_pos[0] = c.camera.x;
+                push.camera_pos[1] = c.camera.y;
+                push.camera_zoom = c.camera.zoom;
+                push.camera_rotation = c.camera.rotation;
+                vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_ALL, 0, sizeof push, &push);
+                vkCmdDraw(cmd, 6, c.sprite_count, 0, c.first_sprite);
+                ++stats_.draw_calls;
+                stats_.sprites += c.sprite_count;
+                break;
+            }
+        }
+    }
+    end_pass();
+    if (!canvas_cleared) {  // nothing touched the canvas: still clear it
+        current = canvas_;
+        begin_pass(nullptr);
+        end_pass();
+    }
+}
+
+void Renderer::record_present(VkCommandBuffer cmd, VkImage image, VkImageView view,
+                              VkExtent2D extent) {
+    image_barrier(cmd, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
+                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT);
+
+    VkRenderingAttachmentInfo color{};
+    color.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    color.imageView = view;
+    color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;  // letterbox bars
+    color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    color.clearValue = clear_value(letterbox_color_, is_srgb(swapchain_->format()));
+    VkRenderingInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+    info.renderArea = {{0, 0}, extent};
+    info.layerCount = 1;
+    info.colorAttachmentCount = 1;
+    info.pColorAttachments = &color;
+    vkCmdBeginRendering(cmd, &info);
+
+    const Viewport v = viewport();
+    const TextureInfo* canvas = resources_->texture_info(canvas_);
+    if (v.width > 0 && v.height > 0 && canvas != nullptr) {
+        const VkViewport vp{float(v.x), float(v.y), float(v.width), float(v.height), 0.0f, 1.0f};
+        const VkRect2D scissor{{v.x, v.y}, {v.width, v.height}};
+        vkCmdSetViewport(cmd, 0, 1, &vp);
+        vkCmdSetScissor(cmd, 0, 1, &scissor);
+        VkDescriptorSet set = resources_->descriptor_set();
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, resources_->pipeline_layout(),
+                                0, 1, &set, 0, nullptr);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          resources_->pipeline(present_pipeline_)->handle);
+        const std::uint32_t push[2] = {canvas->index, sampler_index(scale_filter_, Wrap::Clamp)};
+        vkCmdPushConstants(cmd, resources_->pipeline_layout(), VK_SHADER_STAGE_ALL, 0, sizeof push,
+                           push);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        ++stats_.draw_calls;
+    }
+    vkCmdEndRendering(cmd);
+    ++stats_.passes;
 }
 
 std::optional<Capture> Renderer::end_frame(bool capture) {
@@ -363,65 +720,21 @@ std::optional<Capture> Renderer::end_frame(bool capture) {
     VkImage image = swapchain_->image(image_index_);
     const VkExtent2D extent = swapchain_->extent();
     const std::uint64_t submit_value = gpu_->next_value();
+    stats_ = FrameStats{};
 
     VkCommandBufferBeginInfo begin{};
     begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(vkBeginCommandBuffer(cmd, &begin), "vkBeginCommandBuffer");
 
-    // 1. Pending texture uploads.
+    // 1. Uploads, 2. compute, 3. sprite data, 4. target/canvas passes, 5. window pass.
     resources_->record_uploads(cmd, submit_value);
+    record_compute(cmd);
+    const VkDeviceAddress sprite_address =
+        sprite_buffers_->upload(current_frame_, sprites_.data(), sprites_.size());
+    record_passes(cmd, sprite_address);
+    record_present(cmd, image, swapchain_->view(image_index_), extent);
 
-    // 2. Compute dispatches, then make their writes visible to everything after them.
-    VkDescriptorSet set = resources_->descriptor_set();
-    VkPipelineLayout layout = resources_->pipeline_layout();
-    const bool has_compute = std::any_of(commands_.begin(), commands_.end(),
-                                         [](const Command& c) { return c.compute; });
-    if (has_compute) {
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
-        record_commands(cmd, false);
-        memory_barrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
-                       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                       VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
-    }
-
-    // 3. Render pass: clear, then draws.
-    image_barrier(cmd, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
-                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT);
-
-    const bool srgb = is_srgb(swapchain_->format());
-    auto enc = [srgb](float c) { return srgb ? srgb_to_linear(c) : c; };
-    VkClearValue clear{};
-    clear.color = {{enc(clear_color_.r), enc(clear_color_.g), enc(clear_color_.b), clear_color_.a}};
-
-    VkRenderingAttachmentInfo color{};
-    color.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-    color.imageView = swapchain_->view(image_index_);
-    color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    color.clearValue = clear;
-
-    VkRenderingInfo rendering{};
-    rendering.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-    rendering.renderArea = {{0, 0}, extent};
-    rendering.layerCount = 1;
-    rendering.colorAttachmentCount = 1;
-    rendering.pColorAttachments = &color;
-    vkCmdBeginRendering(cmd, &rendering);
-    {
-        const VkViewport viewport{0.0f, 0.0f, float(extent.width), float(extent.height), 0.0f, 1.0f};
-        const VkRect2D scissor{{0, 0}, extent};
-        vkCmdSetViewport(cmd, 0, 1, &viewport);
-        vkCmdSetScissor(cmd, 0, 1, &scissor);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
-        record_commands(cmd, true);
-    }
-    vkCmdEndRendering(cmd);
-
-    // 4. Optional capture, then hand the image to the presentation engine.
     GpuBuffer readback;
     if (capture) {
         readback = gpu_->create_buffer(VkDeviceSize{extent.width} * extent.height * 4,
@@ -450,8 +763,9 @@ std::optional<Capture> Renderer::end_frame(bool capture) {
                    VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
     check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
     commands_.clear();
+    sprites_.clear();
 
-    // 5. Submit: wait for the acquired image, signal present + the GPU timeline.
+    // Submit: wait for the acquired image, signal present + the GPU timeline.
     VkSemaphore finished = render_finished_[image_index_];
     VkSemaphoreSubmitInfo wait{};
     wait.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
@@ -502,10 +816,10 @@ std::optional<Capture> Renderer::end_frame(bool capture) {
     if (capture) {
         check(vkWaitForFences(context_->device(), 1, &f.in_flight, VK_TRUE, kNoTimeout),
               "vkWaitForFences");
+        gpu_->invalidate_buffer(readback);
         Capture c;
         c.width = extent.width;
         c.height = extent.height;
-        gpu_->invalidate_buffer(readback);
         const auto* src = static_cast<const std::uint8_t*>(readback.mapped);
         c.rgba.assign(src, src + std::size_t(extent.width) * extent.height * 4);
         if (is_bgra(swapchain_->format())) {

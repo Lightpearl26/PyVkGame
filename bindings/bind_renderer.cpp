@@ -65,12 +65,17 @@ nb::object capture_to_numpy(pvk::Capture&& capture) {
 }  // namespace
 
 void bind_renderer(nb::module_& m) {
-    nb::class_<pvk::Renderer>(m, "Renderer", "Vulkan renderer bound to one window.")
-        .def(
+    auto cls = nb::class_<pvk::Renderer>(m, "Renderer", "Vulkan renderer bound to one window.");
+    cls.def(
             "__init__",
             [](pvk::Renderer* self, pvk::Window& window, bool vsync, std::optional<bool> validation,
-               std::optional<std::string> device, std::string app_name, nb::object cache_dir) {
+               std::optional<std::string> device, std::string app_name, nb::object cache_dir,
+               std::optional<std::pair<std::uint32_t, std::uint32_t>> logical_size,
+               pvk::ScaleMode scale_mode, pvk::Filter scale_filter) {
                 pvk::RendererConfig config;
+                config.logical_size = logical_size;
+                config.scale_mode = scale_mode;
+                config.scale_filter = scale_filter;
                 config.vsync = vsync;
                 config.context.validation = validation;
                 config.context.device = std::move(device);
@@ -79,8 +84,11 @@ void bind_renderer(nb::module_& m) {
                 new (self) pvk::Renderer(window, config);
             },
             "window"_a, "vsync"_a = true, "validation"_a = nb::none(), "device"_a = nb::none(),
-            "app_name"_a = "PyVkGame", "cache_dir"_a = nb::none(), nb::keep_alive<1, 2>(),
-            "cache_dir: shader/pipeline cache folder (None = default, '' = disabled).")
+            "app_name"_a = "PyVkGame", "cache_dir"_a = nb::none(), "logical_size"_a = nb::none(),
+            "scale_mode"_a = pvk::ScaleMode::Fit, "scale_filter"_a = pvk::Filter::Linear,
+            nb::keep_alive<1, 2>(),
+            "logical_size: canvas size the game draws in, e.g. (1920, 1080); None follows the "
+            "window. cache_dir: shader/pipeline cache folder (None = default, '' = disabled).")
         // ---- frame loop
         .def("begin_frame", &pvk::Renderer::begin_frame, nb::call_guard<nb::gil_scoped_release>(),
              "Start a frame. Returns False when nothing can be drawn (e.g. minimised window).")
@@ -96,6 +104,7 @@ void bind_renderer(nb::module_& m) {
                 return capture_to_numpy(std::move(*result));
             },
             "capture"_a = false,
+            nb::sig("def end_frame(self, capture: bool = False) -> numpy.typing.NDArray[numpy.uint8] | None"),
             "Submit and present the frame. With capture=True, wait for the GPU and return the "
             "frame as a (height, width, 4) uint8 RGBA numpy array.")
         .def_prop_ro("in_frame", &pvk::Renderer::in_frame)
@@ -192,7 +201,7 @@ void bind_renderer(nb::module_& m) {
                 pvk::GraphicsPipelineDesc desc;
                 desc.vertex = vs;
                 desc.fragment = fs.get();
-                desc.color_format = r.swapchain_format();
+                desc.color_format = pvk::kTargetFormat;
                 desc.blend = blend;
                 desc.topology = topology;
                 auto& rm = r.resources();
@@ -201,7 +210,7 @@ void bind_renderer(nb::module_& m) {
             "fragment"_a, "vertex"_a = nb::none(), "blend"_a = pvk::BlendMode::Alpha,
             "topology"_a = pvk::Topology::Triangles, "name"_a = nb::none(),
             nb::rv_policy::take_ownership,
-            "Build a graphics pipeline drawing into the window. fragment/vertex: Shader objects "
+            "Build a graphics pipeline that draws into the canvas or a render target. fragment/vertex: Shader objects "
             "or file paths. Without a vertex shader, a fullscreen triangle is used "
             "(draw with vertex_count=3; the fragment shader receives v_uv at location 0).")
         .def(
@@ -213,23 +222,6 @@ void bind_renderer(nb::module_& m) {
             },
             "shader"_a, "name"_a = nb::none(), nb::rv_policy::take_ownership)
         // ---- state and stats
-        .def_prop_rw(
-            "clear_color",
-            [](const pvk::Renderer& r) {
-                const pvk::Color c = r.clear_color();
-                return nb::make_tuple(c.r, c.g, c.b, c.a);
-            },
-            [](pvk::Renderer& r, nb::sequence value) {
-                const std::size_t n = nb::len(value);
-                if (n != 3 && n != 4) throw nb::value_error("clear_color needs 3 or 4 components");
-                pvk::Color c;
-                c.r = nb::cast<float>(value[0]);
-                c.g = nb::cast<float>(value[1]);
-                c.b = nb::cast<float>(value[2]);
-                c.a = n == 4 ? nb::cast<float>(value[3]) : 1.0f;
-                r.set_clear_color(c);
-            },
-            "Background colour as (r, g, b[, a]) floats in [0, 1], in sRGB.")
         .def_prop_rw("vsync", &pvk::Renderer::vsync, &pvk::Renderer::set_vsync)
         .def_prop_ro("swapchain_size",
                      [](const pvk::Renderer& r) {
@@ -261,6 +253,7 @@ void bind_renderer(nb::module_& m) {
              "Wait for the GPU and release all resources. Safe to call twice.")
         .def("__enter__", [](pvk::Renderer& r) -> pvk::Renderer& { return r; }, nb::rv_policy::reference)
         .def("__exit__", [](pvk::Renderer& r, nb::args) { r.close(); });
+    bind_renderer_2d(cls);
 }
 
 }  // namespace pvkpy

@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include <vulkan/vulkan_core.h>
@@ -33,11 +34,24 @@ constexpr std::uint32_t kPushConstantSize = 128;
 
 VkFormat to_vk(TextureFormat format) noexcept;
 
+/// Colour format of every render target (the canvas included), so any pipeline can draw
+/// into any target.
+constexpr VkFormat kTargetFormat = VK_FORMAT_R8G8B8A8_SRGB;
+
 struct TextureInfo {
     std::uint32_t width = 0;
     std::uint32_t height = 0;
     TextureFormat format = TextureFormat::Rgba8Srgb;
     std::uint32_t index = 0;  ///< Position in the bindless texture table.
+    bool render_target = false;
+};
+
+/// Internal access to a texture's Vulkan objects (renderer only).
+struct TextureAccess {
+    VkImage image = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkImageLayout* layout = nullptr;  ///< tracked layout, updated by whoever records barriers
+    const TextureInfo* info = nullptr;
 };
 
 /// Owns textures, buffers, samplers and the bindless descriptor set.
@@ -61,7 +75,14 @@ public:
     /// `pixels` is RGBA8, `row_stride` bytes per row (0 = tightly packed). Null → transparent.
     Handle create_texture(std::uint32_t width, std::uint32_t height, TextureFormat format,
                           const std::uint8_t* pixels, std::size_t row_stride = 0);
+    /// A texture that can also be drawn into (format kTargetFormat), cleared to transparent.
+    Handle create_render_target(std::uint32_t width, std::uint32_t height);
     void update_texture(Handle texture, const std::uint8_t* pixels, std::size_t row_stride = 0);
+    /// Replace a sub-rectangle. `pixels` holds width × height RGBA8 texels.
+    void update_texture_region(Handle texture, std::uint32_t x, std::uint32_t y,
+                               std::uint32_t width, std::uint32_t height,
+                               const std::uint8_t* pixels, std::size_t row_stride = 0);
+    [[nodiscard]] std::optional<TextureAccess> texture_access(Handle texture) noexcept;
     void destroy_texture(Handle texture);
     [[nodiscard]] const TextureInfo* texture_info(Handle texture) const noexcept;
     [[nodiscard]] std::size_t texture_count() const noexcept { return textures_.live_count(); }
@@ -106,13 +127,18 @@ private:
     struct Upload {
         Handle texture;
         GpuBuffer staging;  ///< Empty → clear to transparent.
+        VkOffset2D offset{0, 0};
+        VkExtent2D extent{0, 0};  ///< {0,0} → whole texture
     };
+    Handle create_texture_impl(std::uint32_t width, std::uint32_t height, TextureFormat format,
+                               const std::uint8_t* pixels, std::size_t row_stride,
+                               bool render_target);
 
     void create_samplers();
     void create_pipeline_cache();
     void create_descriptors();
     void create_default_textures();
-    GpuBuffer stage_pixels(const TextureInfo& info, const std::uint8_t* pixels,
+    GpuBuffer stage_pixels(std::uint32_t width, std::uint32_t height, const std::uint8_t* pixels,
                            std::size_t row_stride);
     void destroy_texture_now(Texture& texture) noexcept;
 

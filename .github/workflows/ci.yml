@@ -45,6 +45,13 @@ jobs:
         if: runner.os == 'Linux'
         run: PYTHON=python tools/test_gui.sh -v
 
+      - name: Type check (mypy, against the generated stubs)
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          python -m mypy -p pyvkgame --ignore-missing-imports
+          python -m mypy "$GITHUB_WORKSPACE/examples" "$GITHUB_WORKSPACE/tests/python" --ignore-missing-imports
+
       - name: Vulkan report
         run: python -m pyvkgame.info
         continue-on-error: true

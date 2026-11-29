@@ -280,18 +280,18 @@ void ResourceManager::create_default_textures() {
         throw Error("Internal error: default textures got unexpected indices");
 }
 
-GpuBuffer ResourceManager::stage_pixels(const TextureInfo& info, const std::uint8_t* pixels,
-                                        std::size_t row_stride) {
-    const std::size_t row = std::size_t{info.width} * 4;
+GpuBuffer ResourceManager::stage_pixels(std::uint32_t width, std::uint32_t height,
+                                        const std::uint8_t* pixels, std::size_t row_stride) {
+    const std::size_t row = std::size_t{width} * 4;
     if (row_stride == 0) row_stride = row;
     if (row_stride < row) throw Error("row_stride is smaller than width * 4");
-    GpuBuffer staging = gpu_->create_buffer(row * info.height, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+    GpuBuffer staging = gpu_->create_buffer(row * height, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                             MemoryUsage::Upload);
     auto* dst = static_cast<std::uint8_t*>(staging.mapped);
     if (row_stride == row) {
-        std::memcpy(dst, pixels, row * info.height);
+        std::memcpy(dst, pixels, row * height);
     } else {
-        for (std::uint32_t y = 0; y < info.height; ++y)
+        for (std::uint32_t y = 0; y < height; ++y)
             std::memcpy(dst + y * row, pixels + y * row_stride, row);
     }
     gpu_->flush_buffer(staging);
@@ -301,13 +301,23 @@ GpuBuffer ResourceManager::stage_pixels(const TextureInfo& info, const std::uint
 Handle ResourceManager::create_texture(std::uint32_t width, std::uint32_t height,
                                        TextureFormat format, const std::uint8_t* pixels,
                                        std::size_t row_stride) {
+    return create_texture_impl(width, height, format, pixels, row_stride, false);
+}
+
+Handle ResourceManager::create_render_target(std::uint32_t width, std::uint32_t height) {
+    return create_texture_impl(width, height, TextureFormat::Rgba8Srgb, nullptr, 0, true);
+}
+
+Handle ResourceManager::create_texture_impl(std::uint32_t width, std::uint32_t height,
+                                            TextureFormat format, const std::uint8_t* pixels,
+                                            std::size_t row_stride, bool render_target) {
     Gpu& gpu = this->gpu();
     if (width == 0 || height == 0) throw Error("Texture size must be at least 1×1");
     if (textures_.next_index() >= max_textures_)
         throw Error("Too many textures (limit " + std::to_string(max_textures_) + ")");
 
     Texture tex;
-    tex.info = {width, height, format, 0};
+    tex.info = {width, height, format, 0, render_target};
 
     VkImageCreateInfo image{};
     image.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -320,6 +330,7 @@ Handle ResourceManager::create_texture(std::uint32_t width, std::uint32_t height
     image.tiling = VK_IMAGE_TILING_OPTIMAL;
     image.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    if (render_target) image.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     image.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     tex.image = gpu.create_image(image);
 
@@ -332,7 +343,7 @@ Handle ResourceManager::create_texture(std::uint32_t width, std::uint32_t height
         view.format = image.format;
         view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         check(vkCreateImageView(gpu.device(), &view, nullptr, &tex.view), "vkCreateImageView");
-        if (pixels != nullptr) staging = stage_pixels(tex.info, pixels, row_stride);
+        if (pixels != nullptr) staging = stage_pixels(width, height, pixels, row_stride);
     } catch (...) {
         destroy_texture_now(tex);
         throw;
@@ -365,7 +376,28 @@ void ResourceManager::update_texture(Handle texture, const std::uint8_t* pixels,
     const Texture* tex = textures_.get(texture);
     if (tex == nullptr) throw Error("Texture was destroyed");
     if (pixels == nullptr) throw Error("update_texture needs pixel data");
-    uploads_.push_back({texture, stage_pixels(tex->info, pixels, row_stride)});
+    uploads_.push_back({texture, stage_pixels(tex->info.width, tex->info.height, pixels, row_stride)});
+}
+
+void ResourceManager::update_texture_region(Handle texture, std::uint32_t x, std::uint32_t y,
+                                            std::uint32_t width, std::uint32_t height,
+                                            const std::uint8_t* pixels, std::size_t row_stride) {
+    (void)gpu();
+    const Texture* tex = textures_.get(texture);
+    if (tex == nullptr) throw Error("Texture was destroyed");
+    if (pixels == nullptr) throw Error("update_texture_region needs pixel data");
+    if (width == 0 || height == 0) return;
+    if (x + width > tex->info.width || y + height > tex->info.height)
+        throw Error("Region is outside the texture");
+    Upload u{texture, stage_pixels(width, height, pixels, row_stride),
+             {static_cast<std::int32_t>(x), static_cast<std::int32_t>(y)}, {width, height}};
+    uploads_.push_back(u);
+}
+
+std::optional<TextureAccess> ResourceManager::texture_access(Handle texture) noexcept {
+    Texture* t = textures_.get(texture);
+    if (t == nullptr) return std::nullopt;
+    return TextureAccess{t->image.image, t->view, &t->layout, &t->info};
 }
 
 void ResourceManager::destroy_texture(Handle texture) {
@@ -432,7 +464,10 @@ void ResourceManager::record_uploads(VkCommandBuffer cmd, std::uint64_t submit_v
         if (u.staging.buffer != VK_NULL_HANDLE) {
             VkBufferImageCopy region{};
             region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            region.imageExtent = {tex->info.width, tex->info.height, 1};
+            region.imageOffset = {u.offset.x, u.offset.y, 0};
+            region.imageExtent = u.extent.width == 0
+                                     ? VkExtent3D{tex->info.width, tex->info.height, 1}
+                                     : VkExtent3D{u.extent.width, u.extent.height, 1};
             vkCmdCopyBufferToImage(cmd, u.staging.buffer, tex->image.image,
                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
             gpu.defer_at(submit_value, [&gpu, staging = u.staging]() mutable {

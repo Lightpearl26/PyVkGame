@@ -85,6 +85,7 @@ def slang_compiler(slangc: str) -> Callable[[str, ShaderStage, Mapping[str, str]
             args = [
                 slangc, path, "-target", "spirv", "-profile", "spirv_1_6",
                 "-stage", _STAGE_NAMES[stage], "-entry", "main", "-fvk-use-entrypoint-name",
+                "-default-image-format-unknown",
                 "-I", str(INCLUDE_DIR), "-I", str(Path(path).parent),
                 *_defines("-D", defines), "-o", str(out),
             ]  # fmt: skip

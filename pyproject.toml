@@ -45,3 +45,4 @@ known-first-party = ["pyvkgame"]
 
 [tool.ruff.lint.per-file-ignores]
 "python/pyvkgame/keys.py" = ["E741"]  # keys.I and keys.O are intentional names
+"tools/check_shader_compilers.py" = ["E501"]  # long lines are inside embedded shader sources

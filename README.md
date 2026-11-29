@@ -275,7 +275,9 @@ in place, so your Python objects keep working. Set `Renderer(hot_reload=True)`, 
 previous pipeline stays active and `renderer.shader_errors` holds the message with file
 and line.
 
-**Slang and HLSL (optional).** Install the Vulkan SDK, which ships `slangc` and `dxc`, or put
+**Slang and HLSL (optional).** `python tools/check_shader_compilers.py` checks both front
+ends end to end on your machine. It compiles, runs and hot-reloads a fragment effect and a
+compute shader in each language. Install the Vulkan SDK, which ships `slangc` and `dxc`, or put
 those tools on PATH, or set `PYVKGAME_SLANGC` / `PYVKGAME_DXC`, then call
 `pyvkgame.compilers.enable(renderer)`. Files named `x.frag.slang` or `x.comp.hlsl` then load
 like GLSL ones. Include `pyvkgame.slang` / `pyvkgame.hlsl` for the bindless arrays; they
@@ -403,6 +405,13 @@ pytest                         # window tests are skipped
 tools/test_gui.sh              # full suite, including window tests
 ```
 
+On Windows, `tools\test_gui.bat` runs the full suite (windows open on the desktop).
+
+**Full machine check:** `python tools/run_checks.py` runs the Vulkan report, the whole test
+suite, the Slang/HLSL check and the 1080p benchmark. It writes everything to
+`reports/<date-time>/` with a `summary.txt` and a `.zip` ready to share. Use `--skip-tests`,
+`--skip-compilers`, `--skip-bench` or `--frames N` to trim it.
+
 Window tests only run with `PYVKGAME_GUI_TESTS=1`. On Linux, `tools/test_gui.sh` runs
 them inside a private Xvfb server (`apt install xvfb`), so they never open windows on your
 desktop. Some compositors running in a VM without 3D acceleration can crash when test
@@ -432,7 +441,7 @@ tests/      cpp/ (Catch2) and python/ (pytest)
 cmake/      dependency pins
 examples/   runnable demos
 python/     pyvkgame package: native bindings + actions.py, app.py, atlas.py, sprites.py, keys.py
-tools/      helper scripts (test_gui.sh)
+tools/      helper scripts (test_gui.sh/.bat, run_checks.py, check_shader_compilers.py)
 ```
 
 Native core modules:

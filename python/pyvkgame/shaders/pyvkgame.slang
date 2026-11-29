@@ -6,7 +6,8 @@
 
 [[vk::binding(0, 0)]] Texture2D pvk_textures[];
 [[vk::binding(1, 0)]] SamplerState pvk_samplers[6];
-[[vk::binding(2, 0)]] [format("unknown")] RWTexture2D<float4> pvk_images[];
+// Unformatted storage images: pyvkgame.compilers passes -default-image-format-unknown.
+[[vk::binding(2, 0)]] RWTexture2D<float4> pvk_images[];
 
 static const uint PVK_NEAREST_CLAMP = 0;
 static const uint PVK_NEAREST_REPEAT = 1;

@@ -54,7 +54,10 @@ void prepare_post_effects(pvk::Renderer& r) {
     nb::object self = nb::find(&r);
     std::vector<pvk::PostEffect> chain;
     if (self.is_valid() && nb::hasattr(self, "_post_effects")) {
-        for (nb::handle item : nb::list(self.attr("_post_effects"))) {
+        // Explicit object → list cast: MSVC rejects converting the attribute accessor directly.
+        const nb::object stored = self.attr("_post_effects");
+        const nb::list effects = nb::cast<nb::list>(stored);
+        for (nb::handle item : effects) {
             const PyEffect& e = nb::cast<const PyEffect&>(item);
             chain.push_back({e.pipeline().handle, pack_effect(e), e.filter});
         }
@@ -77,8 +80,10 @@ void bind_effects(nb::module_& m, nb::class_<pvk::Renderer>& cls) {
         .def_prop_ro("pipeline", [](PyEffect& e) { return e.pipeline_object; })
         .def_prop_ro("params", [](PyEffect& e) { return e.params; })
         .def_rw("filter", &PyEffect::filter, "How the effect samples its source.")
-        .def_prop_ro("push_constants", [](PyEffect& e) { return e.pipeline_object.attr("push_constants"); })
-        .def("__getitem__", [](PyEffect& e, const std::string& k) { return e.params[k.c_str()]; },
+        .def_prop_ro("push_constants", [](PyEffect& e) -> nb::object {
+            return e.pipeline_object.attr("push_constants");
+        })
+        .def("__getitem__", [](PyEffect& e, const std::string& k) -> nb::object { return e.params[k.c_str()]; },
              nb::sig("def __getitem__(self, name: str, /) -> typing.Any"))
         .def("__setitem__", [](PyEffect& e, const std::string& k, nb::handle v) {
             const auto& members = e.pipeline().get().push_constants;
@@ -151,7 +156,9 @@ void bind_effects(nb::module_& m, nb::class_<pvk::Renderer>& cls) {
         .def_prop_rw(
             "post_effects",
             [](nb::handle self) -> nb::list {
-                return nb::hasattr(self, "_post_effects") ? nb::list(self.attr("_post_effects")) : nb::list();
+                if (!nb::hasattr(self, "_post_effects")) return nb::list();
+                const nb::object stored = self.attr("_post_effects");
+                return nb::cast<nb::list>(stored);
             },
             [](nb::handle self, nb::handle effects) {
                 nb::list chain;

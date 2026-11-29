@@ -8,7 +8,8 @@ Vulkan 1.3; the API is Python (nanobind bindings).
 > resolution scaled to any window, batched sprites, shapes, text, render targets and a
 > camera; keyboard, mouse, gamepad and text input, rebindable actions and a fixed-timestep
 > app loop; plus post-processing effects, compute shaders writing textures, shader hot
-> reload and optional Slang/HLSL front ends. Next: RTX extras (M6).
+> reload and optional Slang/HLSL front ends. **M6 in progress:** ray queries (2D lights and
+> shadows) are done; DLSS comes next.
 > The original pure-Python prototype (0.1) is on `main`.
 
 ## Goals
@@ -67,6 +68,7 @@ directly when you want your own loop.
 
 Demos (each accepts `--frames N` to quit automatically):
 
+- `python examples/lights2d.py`: 2D lights with soft ray-traced shadows in a small dungeon; the mouse carries a light (needs ray queries).
 - `python examples/effects.py`: a compute-shader game of life drawn under moving sprites, then colour grading and a CRT effect. Shaders hot-reload: edit `examples/shaders/*.frag` or `life.comp` while it runs.
 - `python examples/square.py`: the prototype's square demo on `App`. Move with keyboard, gamepad (analog) or mouse; it also shows text input and the last device used.
 - `python examples/jrpg_bench.py`: a 1080p JRPG-like scene with about 6,000 tiles, 200 animated characters, a typing dialog box and a fade. The overlay shows FPS and timings. `--screenshot out.png` saves the last frame.
@@ -223,6 +225,55 @@ Any pipeline can draw into any target, because they all use the same format (RGB
 Layout transitions between passes are automatic. Drawing a target into itself raises an
 error.
 
+### Ray queries (M6)
+
+On GPUs with `VK_KHR_acceleration_structure` and `VK_KHR_ray_query` (RTX-class),
+`renderer.ray_query_supported` is `True` and any shader (fragment, compute) can trace rays
+with `rayQueryEXT`. There's no ray tracing pipeline or shader binding table, just ray
+queries, which is what 2D lighting, shadows and line-of-sight need.
+
+```python
+from pyvkgame.raytracing import wall_boxes
+
+walls = renderer.create_ray_geometry(*wall_boxes([(400, 40, 40, 240), (600, 300, 80, 120)]))
+crate = renderer.create_ray_geometry(*wall_boxes([(0, 0, 60, 60)]))
+scene = renderer.create_ray_scene(max_instances=64)
+
+# every frame (or whenever something moves):
+scene.set_instances([walls, (crate, (crate_x, 540))])
+renderer.apply(lighting, floor, {"scene": scene, "lights": light_buffer, "light_count": 5})
+```
+
+```glsl
+#include "pyvkgame_rt.glsl"
+layout(push_constant) uniform Params { uint64_t scene; vec2 light; /* ... */ } pc;
+...
+if (pvk_visible_2d(pc.scene, pixel, pc.light)) colour += light_colour;
+```
+
+- **Geometry.** `create_ray_geometry(vertices, indices=None, opaque=True)` builds triangles
+  (an `(N, 3)` float array plus an optional triangle list) into a bottom-level structure.
+  The 2D world is the z = 0 plane, so occluders are vertical walls extruded along z:
+  `pyvkgame.raytracing.wall_segments(segments)` and `wall_boxes(rects)` make them.
+- **Scenes.** `create_ray_scene(max_instances)` makes a top-level structure.
+  `scene.set_instances([...])` takes geometries, or tuples `(geometry, transform,
+  custom_index, mask)`, where the transform is `(x, y)`, `(x, y, z)` or a 3×4 matrix
+  (`raytracing.translation`).
+- **Builds.** Geometries and changed scenes are built at the start of the next frame's
+  command buffer, before any draw or dispatch, so every command of a frame sees the
+  instances set last.
+- **In shaders.** A scene reaches a shader through its device address, as a `uint64_t`
+  push constant: pass the `RayScene` object as its value. The include `pyvkgame_rt.glsl`
+  provides:
+  - `pvk_occluded(scene, origin, dir, tmin, tmax, mask)`, any hit;
+  - `pvk_trace(..., out custom_index)`, closest hit distance and instance;
+  - `pvk_visible_2d(scene, a, b)` and `pvk_visible_2d_masked`.
+- **Lifetimes.** Releasing a geometry removes its instances from every scene.
+  `PYVKGAME_RAY_QUERY=0` turns ray queries off, to test fallbacks.
+
+`python examples/lights2d.py` lights a small dungeon with five lights and soft ray-traced
+shadows (four rays per light per pixel, keys 1-8 change it), including a moving crate.
+
 ### Effects, compute and hot reload (M5)
 
 **Effects.** An effect is a fragment shader drawn over a whole target. It reads a source
@@ -370,6 +421,10 @@ default), interleaved with sprites in submission order.
 | `Shader` | `name`, `stage`, `from_cache`, `push_constants`, `push_constant_size`, `bindings`, `workgroup_size`, `spirv` |
 | `Pipeline` | `name`, `compute`, `push_constants`, `push_constant_size`, `workgroup_size`, `pack(values)`, `release()` |
 | `Renderer` (M5) | `load_effect(fragment, blend, filter, name)`, `apply(effect, source, params)`, `post_effects`, `create_storage_texture(w, h, format)`, `storage_textures_supported`, `dispatch_for(pipeline, w, h, d, push)`, `reload_shaders()`, `hot_reload`, `shader_errors`, `register_compiler(ext, fn)`, `unregister_compiler`, `compiler_extensions`, `debug_group(name)`, `time` |
+| `Renderer` (M6) | `ray_query_supported`, `create_ray_geometry(vertices, indices, opaque)`, `create_ray_scene(max_instances)` |
+| `RayGeometry` | `triangle_count`, `alive`, `release()` |
+| `RayScene` | `set_instances(instances)`, `instance_count`, `max_instances`, `address`, `release()` |
+| `pyvkgame.raytracing` | `wall_segments(segments, depth)`, `wall_boxes(rects, depth)`, `translation(x, y, z)` |
 | `Effect` | `effect[name] = value`, `params`, `filter`, `pipeline`, `push_constants` |
 | `Texture` (M5) | `format`, `render_target`, `storage` |
 | `pyvkgame.compilers` | `enable(renderer)`, `find_slangc()`, `find_dxc()`, `slang_compiler(path)`, `hlsl_compiler(path)`, `INCLUDE_DIR`, `CompilerError` |
@@ -396,6 +451,7 @@ Only one `Renderer` can exist at a time for now.
 | Variable | Effect |
 |----------|--------|
 | `PYVKGAME_VALIDATION=1/0` | Force the Vulkan validation layer on or off (default: on in Debug builds) |
+| `PYVKGAME_RAY_QUERY=0` | Turn ray queries off even when the GPU has them |
 | `PYVKGAME_DEVICE=<index or name>` | Choose the GPU (same as `Renderer(device=...)`) |
 | `PYVKGAME_GLFW_PLATFORM=x11/wayland/win32` | Force the GLFW platform backend |
 | `PYVKGAME_CACHE_DIR=<folder>` | Shader/pipeline cache location (default: `%LOCALAPPDATA%\pyvkgame\cache` or `~/.cache/pyvkgame`) |
@@ -468,10 +524,11 @@ Native core modules:
 | `render2d/scaling` | Logical size → window viewport (fit / integer / stretch), coordinate mapping |
 | `render2d/sprite_batch` | 64-byte sprite records, per-frame instance buffers |
 | `render2d/font` | FreeType faces, on-demand glyph atlas, kerning, wrapping, alignment |
-| `frame/renderer` | Frames in flight (2). Each frame records uploads, then every command in submission order: passes per target (sprite runs, custom draws, effects) and compute dispatches, with automatic barriers. Then the post-effect chain, the present pass that scales the result into the window, and optional capture. Also swapchain rebuilds, reloadable pipeline recipes and debug labels. |
+| `raytracing/ray_tracing` | Bottom-level (triangles) and top-level (instances) acceleration structures, per-frame instance uploads, shared scratch buffer, builds recorded before the frame's passes |
+| `frame/renderer` | Frames in flight (2). Each frame records uploads and acceleration structure builds, then every command in submission order: passes per target (sprite runs, custom draws, effects) and compute dispatches, with automatic barriers. Then the post-effect chain, the present pass that scales the result into the window, and optional capture. Also swapchain rebuilds, reloadable pipeline recipes and debug labels. |
 
 Built-in shaders (`shaders/builtin/`: fullscreen triangle, sprites, present pass) are
-compiled to SPIR-V at build time and embedded, along with `shaders/include/pyvkgame.glsl`.
+compiled to SPIR-V at build time and embedded, along with `shaders/include/pyvkgame.glsl` and `pyvkgame_rt.glsl`.
 
 ## Roadmap
 
@@ -483,11 +540,12 @@ compiled to SPIR-V at build time and embedded, along with `shaders/include/pyvkg
 | M3 ✅ | 2D renderer: sprite batch, atlas, text, render targets, logical resolution |
 | M4 ✅ | Input (gamepad, text, action map), app loop |
 | M5 ✅ | Effects and post chain, compute with storage textures in submission order, hot reload, Slang and HLSL plugins |
-| M6 | DLSS (Streamline) and ray tracing |
+| M6 (in progress) | Ray queries ✅ (acceleration structures, 2D shadows and line of sight); DLSS (Streamline) next |
 
 ## Known issues
 
 - GitHub Actions doesn't run at the moment (the account is locked for billing), so CI results are unavailable. Everything is tested locally.
+- Ray queries: triangle geometry only (no AABB/procedural primitives), scenes are fully rebuilt when their instances change (no refit), and scenes are reachable from GLSL only (`pyvkgame_rt.glsl`): Slang and HLSL have no tested way yet to turn a `uint64_t` address into an acceleration structure. Tested on an RTX 5060 Ti; GPUs without ray queries (llvmpipe in the Linux VM) skip those tests.
 - Gamepads have only been tested through virtual pads so far; real controllers still need a check on hardware.
 - Slang and HLSL pass the end-to-end check with the real `slangc` and `dxc` from the Vulkan SDK on Windows (RTX 5060 Ti). Compilers drop unused push constant members, and may fold away whole expressions (`x * 0.0`), so a member the shader no longer reads can't be set by name, including after a hot reload.
 - Sync is deliberately coarse: there's a full memory barrier around each dispatch. It is correct, but not as tight as per-resource tracking. There is no reordering or culling of passes yet: commands run in the order you submit them.

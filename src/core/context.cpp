@@ -266,8 +266,18 @@ void Context::pick_physical_device(const ContextConfig& config) {
 
 void Context::create_device() {
     // Optional features: query, then enable what the device has.
+    const bool rt_extensions =
+        device_has_extension(physical_device_, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
+        device_has_extension(physical_device_, VK_KHR_RAY_QUERY_EXTENSION_NAME) &&
+        device_has_extension(physical_device_, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+    VkPhysicalDeviceRayQueryFeaturesKHR s_rq{};
+    s_rq.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR s_as{};
+    s_as.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
+    s_as.pNext = &s_rq;
     VkPhysicalDeviceVulkan12Features s12{};
     s12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    if (rt_extensions) s12.pNext = &s_as;  // only chain structs of extensions that exist
     VkPhysicalDeviceFeatures2 supported{};
     supported.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     supported.pNext = &s12;
@@ -276,11 +286,26 @@ void Context::create_device() {
                       supported.features.shaderStorageImageWriteWithoutFormat &&
                       s12.shaderStorageImageArrayNonUniformIndexing &&
                       s12.descriptorBindingStorageImageUpdateAfterBind;
+    const bool disabled_by_env = [] {
+        const char* env = std::getenv("PYVKGAME_RAY_QUERY");
+        return env != nullptr && std::string(env) == "0";
+    }();
+    ray_query_ = rt_extensions && !disabled_by_env && s_as.accelerationStructure &&
+                 s_rq.rayQuery && supported.features.shaderInt64;
+
+    VkPhysicalDeviceRayQueryFeaturesKHR f_rq{};
+    f_rq.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+    f_rq.rayQuery = VK_TRUE;
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR f_as{};
+    f_as.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
+    f_as.pNext = &f_rq;
+    f_as.accelerationStructure = VK_TRUE;
 
     VkPhysicalDeviceVulkan13Features f13{};
     f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
     f13.dynamicRendering = VK_TRUE;
     f13.synchronization2 = VK_TRUE;
+    if (ray_query_) f13.pNext = &f_as;
 
     VkPhysicalDeviceVulkan12Features f12{};
     f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -305,6 +330,7 @@ void Context::create_device() {
         features.features.shaderStorageImageReadWithoutFormat = VK_TRUE;
         features.features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
     }
+    if (ray_query_) features.features.shaderInt64 = VK_TRUE;
 
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo queue_info{};
@@ -313,15 +339,20 @@ void Context::create_device() {
     queue_info.queueCount = 1;
     queue_info.pQueuePriorities = &priority;
 
-    const char* extensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    std::vector<const char*> extensions = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    if (ray_query_) {
+        extensions.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+        extensions.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+        extensions.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+    }
 
     VkDeviceCreateInfo create{};
     create.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     create.pNext = &features;
     create.queueCreateInfoCount = 1;
     create.pQueueCreateInfos = &queue_info;
-    create.enabledExtensionCount = 1;
-    create.ppEnabledExtensionNames = extensions;
+    create.enabledExtensionCount = static_cast<std::uint32_t>(extensions.size());
+    create.ppEnabledExtensionNames = extensions.data();
 
     check(vkCreateDevice(physical_device_, &create, nullptr, &device_), "vkCreateDevice");
     volkLoadDevice(device_);

@@ -61,6 +61,7 @@ function(pvk_embed_shader input symbol header)
 endfunction()
 
 pvk_embed_text(${CMAKE_CURRENT_SOURCE_DIR}/shaders/include/pyvkgame.glsl kPyvkgameGlsl pyvkgame_glsl.hpp)
+pvk_embed_text(${CMAKE_CURRENT_SOURCE_DIR}/shaders/include/pyvkgame_rt.glsl kPyvkgameRtGlsl pyvkgame_rt_glsl.hpp)
 pvk_embed_shader(${CMAKE_CURRENT_SOURCE_DIR}/shaders/builtin/fullscreen.vert kFullscreenVertSpirv fullscreen_vert.hpp)
 pvk_embed_shader(${CMAKE_CURRENT_SOURCE_DIR}/shaders/builtin/sprite.vert kSpriteVertSpirv sprite_vert.hpp)
 pvk_embed_shader(${CMAKE_CURRENT_SOURCE_DIR}/shaders/builtin/sprite.frag kSpriteFragSpirv sprite_frag.hpp)
@@ -103,6 +104,7 @@ add_library(pyvkgame_core STATIC
   src/render2d/font.cpp
   src/frame/swapchain.cpp
   src/frame/renderer.cpp
+  src/raytracing/ray_tracing.cpp
   ${volk_SOURCE_DIR}/volk.c
 )
 add_dependencies(pyvkgame_core pyvkgame_embedded)
@@ -137,7 +139,7 @@ if(PYVKGAME_BUILD_PYTHON)
   find_package(nanobind CONFIG REQUIRED)
 
   nanobind_add_module(_core STABLE_ABI NB_STATIC
-    bindings/module.cpp bindings/bind_core.cpp bindings/bind_resources.cpp bindings/bind_renderer.cpp bindings/bind_2d.cpp bindings/bind_input.cpp bindings/bind_effects.cpp)
+    bindings/module.cpp bindings/bind_core.cpp bindings/bind_resources.cpp bindings/bind_renderer.cpp bindings/bind_2d.cpp bindings/bind_input.cpp bindings/bind_effects.cpp bindings/bind_raytracing.cpp)
   target_link_libraries(_core PRIVATE pyvkgame_core)
   install(TARGETS _core LIBRARY DESTINATION pyvkgame)
 

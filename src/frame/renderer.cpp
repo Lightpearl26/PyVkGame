@@ -17,6 +17,7 @@
 #include "frame/swapchain.hpp"
 #include "memory/gpu.hpp"
 #include "platform/window.hpp"
+#include "raytracing/ray_tracing.hpp"
 #include "render2d/sprite_batch.hpp"
 #include "shader/shader.hpp"
 
@@ -124,6 +125,7 @@ Renderer::Renderer(Window& window, const RendererConfig& config)
         gpu_ = std::make_unique<Gpu>(*context_);
         resources_ = std::make_shared<ResourceManager>(
             *gpu_, pipeline_cache_path(cache_dir, context_->device_info()));
+        ray_tracing_ = std::make_shared<RayTracing>(*gpu_, context_->ray_query());
         shaders_ = std::make_unique<ShaderSystem>(cache_dir);
         sprite_buffers_ = std::make_unique<SpriteBuffers<kFramesInFlight>>(*gpu_);
         const auto [w, h] = window_.framebuffer_size();
@@ -152,6 +154,8 @@ void Renderer::close() {
     sprite_buffers_.reset();
     fullscreen_vs_.reset();
     shaders_.reset();
+    if (ray_tracing_) ray_tracing_->shutdown();  // Python objects may still hold it
+    ray_tracing_.reset();
     if (resources_) resources_->shutdown();  // Python objects may still hold the (dead) manager
     resources_.reset();
     gpu_.reset();
@@ -166,6 +170,10 @@ const Context& Renderer::context() const {
 Gpu& Renderer::gpu() const {
     if (!gpu_) throw Error("Renderer is closed");
     return *gpu_;
+}
+const std::shared_ptr<RayTracing>& Renderer::ray_tracing() const {
+    if (!ray_tracing_) throw Error("Renderer is closed");
+    return ray_tracing_;
 }
 const std::shared_ptr<ResourceManager>& Renderer::resources() const {
     if (!resources_) throw Error("Renderer is closed");
@@ -1013,10 +1021,11 @@ std::optional<Capture> Renderer::end_frame(bool capture) {
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(vkBeginCommandBuffer(cmd, &begin), "vkBeginCommandBuffer");
 
-    // 1. Uploads, 2. sprite data, 3. passes and dispatches in submission order,
+    // 1. Uploads and ray tracing builds, 2. sprite data, 3. passes and dispatches in submission order,
     // 4. post-processing of the canvas, 5. window pass.
     while (label_depth_ > 0) pop_label_unchecked();
     resources_->record_uploads(cmd, submit_value);
+    ray_tracing_->record_builds(cmd, current_frame_);  // acceleration structures, then passes
     const VkDeviceAddress sprite_address =
         sprite_buffers_->upload(current_frame_, sprites_.data(), sprites_.size());
     record_passes(cmd, sprite_address);

@@ -9,6 +9,7 @@
 
 #include "core/error.hpp"
 #include "embedded/pyvkgame_glsl.hpp"
+#include "embedded/pyvkgame_rt_glsl.hpp"
 #include "shader/shader.hpp"
 
 namespace pvk {
@@ -77,6 +78,15 @@ PushConstantMember describe_member(const SpvReflectBlockVariable& var) {
     const bool is_int = flags & SPV_REFLECT_TYPE_FLAG_INT;
     const bool is_bool = flags & SPV_REFLECT_TYPE_FLAG_BOOL;
     const bool is_signed = type->traits.numeric.scalar.signedness != 0;
+    if (is_int && type->traits.numeric.scalar.width == 64 &&
+        !(flags & (SPV_REFLECT_TYPE_FLAG_VECTOR | SPV_REFLECT_TYPE_FLAG_MATRIX)) &&
+        m.array_size == 1) {
+        // 64-bit scalars carry addresses (ray scenes, raw buffer addresses): packed like
+        // buffer references, 8 bytes.
+        m.kind = ScalarKind::Pointer;
+        m.type_name = is_signed ? "int64_t" : "uint64_t";
+        return m;
+    }
     m.kind = is_float  ? ScalarKind::Float
              : is_bool ? ScalarKind::Bool
              : is_int  ? (is_signed ? ScalarKind::Int : ScalarKind::UInt)
@@ -140,6 +150,7 @@ std::uint64_t fnv1a64(std::string_view data, std::uint64_t seed) noexcept {
 const std::map<std::string, std::string>& builtin_includes() {
     static const std::map<std::string, std::string> files = {
         {"pyvkgame.glsl", kPyvkgameGlsl},
+        {"pyvkgame_rt.glsl", kPyvkgameRtGlsl},
     };
     return files;
 }
@@ -205,8 +216,8 @@ std::string check_layout_compatibility(const ShaderReflection& r) {
             return "resource '" + b.name + "' (set " + std::to_string(b.set) + ", binding " +
                    std::to_string(b.binding) + ", " + b.type +
                    ") is not part of the PyVkGame layout. Use #include \"pyvkgame.glsl\" for "
-                   "textures/samplers/storage images and buffer references (push constants) "
-                   "for buffers";
+                   "textures/samplers/storage images, buffer references (push constants) "
+                   "for buffers and a uint64_t push constant for ray scenes";
         }
     }
     if (r.vertex_inputs > 0) {

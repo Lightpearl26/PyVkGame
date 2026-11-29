@@ -271,6 +271,7 @@ void bind_renderer(nb::module_& m) {
         .def("__exit__", [](pvk::Renderer& r, nb::args) { r.close(); });
     bind_renderer_2d(cls);
     bind_effects(m, cls);
+    bind_raytracing(m, cls);
 }
 
 }  // namespace pvkpy

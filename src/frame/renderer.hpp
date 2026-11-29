@@ -27,6 +27,7 @@ namespace pvk {
 class Window;
 class Swapchain;
 class Gpu;
+class RayTracing;
 class ShaderSystem;
 struct ShaderModule;
 template <std::size_t>
@@ -180,6 +181,8 @@ public:
     [[nodiscard]] const Context& context() const;
     [[nodiscard]] Gpu& gpu() const;
     [[nodiscard]] const std::shared_ptr<ResourceManager>& resources() const;
+    /// Acceleration structures (check ray_tracing()->supported()).
+    [[nodiscard]] const std::shared_ptr<RayTracing>& ray_tracing() const;
     [[nodiscard]] ShaderSystem& shaders() const;
     /// Built-in fullscreen-triangle vertex shader (outputs v_uv at location 0).
     [[nodiscard]] const ShaderModule& fullscreen_vertex_shader();
@@ -250,6 +253,7 @@ private:
     std::unique_ptr<Context> context_;
     std::unique_ptr<Gpu> gpu_;
     std::shared_ptr<ResourceManager> resources_;
+    std::shared_ptr<RayTracing> ray_tracing_;
     std::unique_ptr<ShaderSystem> shaders_;
     std::unique_ptr<ShaderModule> fullscreen_vs_;
     std::unique_ptr<Swapchain> swapchain_;

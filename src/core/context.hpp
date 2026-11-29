@@ -46,6 +46,8 @@ public:
     [[nodiscard]] bool validation_enabled() const noexcept { return messenger_ != VK_NULL_HANDLE; }
     /// Storage images (compute writes into textures): unformatted load/store, bindless.
     [[nodiscard]] bool storage_images() const noexcept { return storage_images_; }
+    /// Acceleration structures + ray queries enabled (off with PYVKGAME_RAY_QUERY=0).
+    [[nodiscard]] bool ray_query() const noexcept { return ray_query_; }
     /// VK_EXT_debug_utils is enabled: command labels show up in RenderDoc / Nsight.
     [[nodiscard]] bool debug_labels() const noexcept { return debug_utils_; }
     [[nodiscard]] ValidationStats validation_stats() const noexcept;
@@ -72,6 +74,7 @@ private:
     DeviceInfo device_info_;
     bool owns_slot_ = false;
     bool storage_images_ = false;
+    bool ray_query_ = false;
     bool debug_utils_ = false;
     std::atomic<std::uint32_t> validation_errors_{0};
     std::atomic<std::uint32_t> validation_warnings_{0};

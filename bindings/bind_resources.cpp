@@ -41,7 +41,8 @@ bool is_scalar(nb::handle v) {
 void flatten(nb::handle v, std::vector<nb::object>& out) {
     if (PyUnicode_Check(v.ptr()) || PyBytes_Check(v.ptr()))
         throw nb::type_error("strings are not valid push constant values");
-    if (nb::isinstance<PyTexture>(v) || nb::isinstance<PyBuffer>(v) || is_scalar(v)) {
+    if (nb::isinstance<PyTexture>(v) || nb::isinstance<PyBuffer>(v) || nb::isinstance<PyRayScene>(v) ||
+        is_scalar(v)) {
         out.push_back(nb::borrow(v));
         return;
     }
@@ -51,6 +52,7 @@ void flatten(nb::handle v, std::vector<nb::object>& out) {
 std::uint64_t to_integer(nb::handle v, const pvk::PushConstantMember& m) {
     if (nb::isinstance<PyTexture>(v)) return nb::cast<PyTexture&>(v).info().index;
     if (nb::isinstance<PyBuffer>(v)) return nb::cast<PyBuffer&>(v).get().address;
+    if (nb::isinstance<PyRayScene>(v)) return nb::cast<PyRayScene&>(v).address();
     if (!is_scalar(v)) throw nb::type_error(("'" + m.name + "' expects a number").c_str());
     nb::int_ i(v);  // accepts bool and numpy integers
     if (m.kind == pvk::ScalarKind::Int) return static_cast<std::uint64_t>(nb::cast<std::int64_t>(i));

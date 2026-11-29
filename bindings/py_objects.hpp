@@ -7,6 +7,7 @@
 
 #include "frame/renderer.hpp"
 #include "platform/window.hpp"
+#include "raytracing/ray_tracing.hpp"
 
 #include "core/error.hpp"
 #include "resources/resources.hpp"
@@ -81,6 +82,44 @@ struct PyPipeline {
     }
 };
 
+/// Bottom-level acceleration structure (triangles), placed in scenes by instances.
+struct PyRayGeometry {
+    std::shared_ptr<pvk::RayTracing> rt;
+    pvk::Handle handle;
+    PyRayGeometry(std::shared_ptr<pvk::RayTracing> r, pvk::Handle h) : rt(std::move(r)), handle(h) {}
+    PyRayGeometry(const PyRayGeometry&) = delete;
+    PyRayGeometry& operator=(const PyRayGeometry&) = delete;
+    ~PyRayGeometry() { release(); }
+    void release() {
+        if (rt) rt->destroy_geometry(handle);
+        rt.reset();
+    }
+    pvk::RayTracing& get() const {
+        if (!rt || !rt->alive()) throw pvk::Error("RayGeometry was released (or its renderer closed)");
+        if (!rt->geometry_alive(handle)) throw pvk::Error("RayGeometry was released");
+        return *rt;
+    }
+};
+
+/// Top-level acceleration structure; shaders reach it through its address (uint64_t).
+struct PyRayScene {
+    std::shared_ptr<pvk::RayTracing> rt;
+    pvk::Handle handle;
+    PyRayScene(std::shared_ptr<pvk::RayTracing> r, pvk::Handle h) : rt(std::move(r)), handle(h) {}
+    PyRayScene(const PyRayScene&) = delete;
+    PyRayScene& operator=(const PyRayScene&) = delete;
+    ~PyRayScene() { release(); }
+    void release() {
+        if (rt) rt->destroy_scene(handle);
+        rt.reset();
+    }
+    pvk::RayTracing& get() const {
+        if (!rt || !rt->alive()) throw pvk::Error("RayScene was released (or its renderer closed)");
+        return *rt;
+    }
+    [[nodiscard]] std::uint64_t address() const { return get().scene_address(handle); }
+};
+
 struct PyShader {
     std::shared_ptr<pvk::ShaderModule> module;
 };
@@ -89,6 +128,7 @@ struct PyShader {
 /// using the pipeline's reflection.
 void bind_renderer_2d(nb::class_<pvk::Renderer>& cls);
 void bind_effects(nb::module_& m, nb::class_<pvk::Renderer>& cls);
+void bind_raytracing(nb::module_& m, nb::class_<pvk::Renderer>& cls);
 void prepare_post_effects(pvk::Renderer& r);
 std::shared_ptr<pvk::ShaderModule> resolve_shader(pvk::Renderer& r, nb::handle obj,
                                                   pvk::ShaderStage expected);

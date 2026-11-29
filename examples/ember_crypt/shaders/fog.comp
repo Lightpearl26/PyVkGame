@@ -1,0 +1,41 @@
+#version 460
+// Ember Crypt: fog of war for the minimap, one texel per map tile.
+// The storage texture holds the fog colour: opaque black where the player has not been,
+// transparent once explored. It is drawn over the minimap like any texture.
+// With USE_RAY_QUERY, a tile is only revealed when the player can see it (line of sight
+// through the same RayScene as the lighting); without it, everything in range is revealed.
+#include "pyvkgame.glsl"
+#ifdef USE_RAY_QUERY
+#include "pyvkgame_rt.glsl"
+#endif
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant) uniform Push {
+#ifdef USE_RAY_QUERY
+    uint64_t scene;
+#endif
+    uint fog;        // storage texture index (Texture.index, or pass the Texture)
+    uint reset;      // non-zero: cover everything again
+    vec2 player;     // player position in world pixels
+    float tile;      // tile size in world pixels
+    float radius;    // reveal radius in world pixels
+} pc;
+
+void main() {
+    const ivec2 cell = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 size = imageSize(pvk_images[pc.fog]);
+    if (cell.x >= size.x || cell.y >= size.y) return;
+    if (pc.reset != 0u) {
+        imageStore(pvk_images[pc.fog], cell, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+    const vec2 centre = (vec2(cell) + 0.5) * pc.tile;
+    if (distance(centre, pc.player) > pc.radius) return;
+#ifdef USE_RAY_QUERY
+    // Look at the tile's centre and, for walls, at the edge facing the player.
+    const vec2 toward = normalize(pc.player - centre) * pc.tile * 0.55;
+    if (!pvk_visible_2d(pc.scene, pc.player, centre) &&
+        !pvk_visible_2d(pc.scene, pc.player, centre + toward)) return;
+#endif
+    imageStore(pvk_images[pc.fog], cell, vec4(0.0));  // explored: transparent from now on
+}

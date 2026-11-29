@@ -1,36 +1,48 @@
 [build-system]
-requires = ["setuptools>=68", "wheel", "pybind11"]
-build-backend = "setuptools.build_meta"
+requires = ["scikit-build-core>=0.10", "nanobind>=2.4"]
+build-backend = "scikit_build_core.build"
 
 [project]
 name = "pyvkgame"
-version = "0.1.0"
-description = "A pygame-like API for quick game prototyping with GLFW and Vulkan-oriented rendering"
+version = "0.2.0.dev0"
+description = "GPU-first Vulkan graphics library with a native C++ core and a Python API"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 license = { text = "MIT" }
-authors = [
-    { name = "Lightpearl" }
-]
-dependencies = [
-    "glfw>=2.7.0",
-    "vulkan>=1.3.275.1",
-    "Pillow>=10.0.0",
-    "simpleaudio>=1.0.4",
-    "pyshader>=0.7.0",
-    "numpy>=2.4.6",
-    "freetype-py>=2.5.1"
-]
+authors = [{ name = "Lightpearl" }]
+dependencies = ["numpy>=2.0"]
 
 [project.optional-dependencies]
-dev = [
-    "pytest>=8.0.0",
-    "mypy>=1.8.0",
-    "ruff>=0.5.0"
-]
+dev = ["pytest>=8.0", "ruff>=0.5", "mypy>=1.8"]
 
-[tool.setuptools]
-package-dir = {"" = "src"}
+[project.scripts]
+pyvkgame-info = "pyvkgame.info:main"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.scikit-build]
+minimum-version = "build-system.requires"
+build-dir = "build/{wheel_tag}"
+wheel.py-api = "cp312"
+wheel.packages = ["python/pyvkgame"]
+cmake.build-type = "Release"
+
+[tool.scikit-build.cmake.define]
+PYVKGAME_BUILD_PYTHON = "ON"
+PYVKGAME_BUILD_TESTS = "OFF"
+
+[tool.pytest.ini_options]
+testpaths = ["tests/python"]
+markers = ["gui: opens windows (needs PYVKGAME_GUI_TESTS=1, see tools/test_gui.sh)"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["pyvkgame"]
+
+[tool.ruff.lint.per-file-ignores]
+"python/pyvkgame/keys.py" = ["E741"]  # keys.I and keys.O are intentional names
+"tools/check_shader_compilers.py" = ["E501"]  # long lines are inside embedded shader sources

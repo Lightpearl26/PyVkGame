@@ -1,0 +1,23 @@
+# Usage: cmake -DINPUT=<file> -DOUTPUT=<header> -DSYMBOL=<name> [-DBINARY=1] -P EmbedFile.cmake
+# Text files become a raw string literal; binary files (SPIR-V) a uint32_t array.
+if(BINARY)
+  file(READ "${INPUT}" hex HEX)
+  string(LENGTH "${hex}" hex_len)
+  math(EXPR word_count "${hex_len} / 8")
+  set(words "")
+  set(i 0)
+  while(i LESS hex_len)
+    string(SUBSTRING "${hex}" ${i} 8 w)
+    # SPIR-V is little-endian on disk: reverse the byte order of each word.
+    string(SUBSTRING "${w}" 6 2 b0)
+    string(SUBSTRING "${w}" 4 2 b1)
+    string(SUBSTRING "${w}" 2 2 b2)
+    string(SUBSTRING "${w}" 0 2 b3)
+    string(APPEND words "0x${b0}${b1}${b2}${b3}u,")
+    math(EXPR i "${i} + 8")
+  endwhile()
+  file(WRITE "${OUTPUT}" "#pragma once\n#include <cstdint>\ninline constexpr std::uint32_t ${SYMBOL}[] = {${words}};\n")
+else()
+  file(READ "${INPUT}" text)
+  file(WRITE "${OUTPUT}" "#pragma once\ninline constexpr const char* ${SYMBOL} = R\"PVK_EMBED(${text})PVK_EMBED\";\n")
+endif()

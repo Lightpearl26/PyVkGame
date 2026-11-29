@@ -21,6 +21,11 @@ namespace nb = nanobind;
 struct PyTexture {
     std::shared_ptr<pvk::ResourceManager> rm;
     pvk::Handle handle;
+    PyTexture(std::shared_ptr<pvk::ResourceManager> r, pvk::Handle h) : rm(std::move(r)), handle(h) {}
+    // Owning handles: never copied (a copy's destructor would release the resource).
+    PyTexture(const PyTexture&) = delete;
+    PyTexture& operator=(const PyTexture&) = delete;
+    PyTexture(PyTexture&& o) noexcept : rm(std::move(o.rm)), handle(o.handle) {}
     ~PyTexture() { release(); }
     void release() {
         if (rm) rm->destroy_texture(handle);
@@ -37,6 +42,11 @@ struct PyTexture {
 struct PyBuffer {
     std::shared_ptr<pvk::ResourceManager> rm;
     pvk::Handle handle;
+    PyBuffer(std::shared_ptr<pvk::ResourceManager> r, pvk::Handle h) : rm(std::move(r)), handle(h) {}
+    // Owning handles: never copied (a copy's destructor would release the resource).
+    PyBuffer(const PyBuffer&) = delete;
+    PyBuffer& operator=(const PyBuffer&) = delete;
+    PyBuffer(PyBuffer&& o) noexcept : rm(std::move(o.rm)), handle(o.handle) {}
     ~PyBuffer() { release(); }
     void release() {
         if (rm) rm->destroy_buffer(handle);
@@ -53,6 +63,11 @@ struct PyBuffer {
 struct PyPipeline {
     std::shared_ptr<pvk::ResourceManager> rm;
     pvk::Handle handle;
+    PyPipeline(std::shared_ptr<pvk::ResourceManager> r, pvk::Handle h) : rm(std::move(r)), handle(h) {}
+    // Owning handles: never copied (a copy's destructor would release the resource).
+    PyPipeline(const PyPipeline&) = delete;
+    PyPipeline& operator=(const PyPipeline&) = delete;
+    PyPipeline(PyPipeline&& o) noexcept : rm(std::move(o.rm)), handle(o.handle) {}
     ~PyPipeline() { release(); }
     void release() {
         if (rm) rm->destroy_pipeline(handle);
@@ -73,6 +88,11 @@ struct PyShader {
 /// Pack push constants: raw bytes-like objects are copied; dicts are packed by member name
 /// using the pipeline's reflection.
 void bind_renderer_2d(nb::class_<pvk::Renderer>& cls);
+void bind_effects(nb::module_& m, nb::class_<pvk::Renderer>& cls);
+void prepare_post_effects(pvk::Renderer& r);
+std::shared_ptr<pvk::ShaderModule> resolve_shader(pvk::Renderer& r, nb::handle obj,
+                                                  pvk::ShaderStage expected);
+std::string to_path(nb::handle obj);
 
 std::vector<std::uint8_t> pack_push_constants(const pvk::Pipeline& pipeline, nb::handle value);
 

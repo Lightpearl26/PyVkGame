@@ -19,7 +19,13 @@ namespace pvk {
 enum class TextureFormat : std::uint8_t {
     Rgba8Srgb,   ///< Colour images (sampling returns linear values).
     Rgba8Unorm,  ///< Data images (normal maps, lookup tables): no conversion.
+    Rgba16Float, ///< HDR / accumulation (storage textures).
+    Rgba32Float, ///< Full-precision data (storage textures).
+    R32Float,    ///< Single-channel data (storage textures).
 };
+
+/// Bytes per texel of a format.
+std::uint32_t texel_size(TextureFormat format) noexcept;
 
 enum class Filter : std::uint8_t { Nearest, Linear };
 enum class Wrap : std::uint8_t { Clamp, Repeat, Mirror };
@@ -44,6 +50,7 @@ struct TextureInfo {
     TextureFormat format = TextureFormat::Rgba8Srgb;
     std::uint32_t index = 0;  ///< Position in the bindless texture table.
     bool render_target = false;
+    bool storage = false;  ///< writable from compute (pvk_images[index]); layout GENERAL
 };
 
 /// Internal access to a texture's Vulkan objects (renderer only).
@@ -77,6 +84,10 @@ public:
                           const std::uint8_t* pixels, std::size_t row_stride = 0);
     /// A texture that can also be drawn into (format kTargetFormat), cleared to transparent.
     Handle create_render_target(std::uint32_t width, std::uint32_t height);
+    /// A texture compute shaders can write (pvk_images[index]) and anything can sample.
+    /// Cleared to zero. Needs Context::storage_images().
+    Handle create_storage_texture(std::uint32_t width, std::uint32_t height, TextureFormat format);
+    [[nodiscard]] bool storage_supported() const noexcept { return storage_supported_; }
     void update_texture(Handle texture, const std::uint8_t* pixels, std::size_t row_stride = 0);
     /// Replace a sub-rectangle. `pixels` holds width × height RGBA8 texels.
     void update_texture_region(Handle texture, std::uint32_t x, std::uint32_t y,
@@ -100,8 +111,14 @@ public:
 
     // ---- pipelines ----------------------------------------------------------------
     Handle create_graphics_pipeline(const GraphicsPipelineDesc& desc, const std::string& name);
+    /// Build without registering (used for hot reload).
+    Pipeline build_graphics(const GraphicsPipelineDesc& desc, const std::string& name);
+    Pipeline build_compute(const ShaderModule& module, const std::string& name);
     Handle create_compute_pipeline(const ShaderModule& module, const std::string& name);
     void destroy_pipeline(Handle pipeline);
+    /// Swap in a rebuilt pipeline under the same handle (hot reload). The old VkPipeline is
+    /// destroyed once frames using it are done.
+    void replace_pipeline(Handle pipeline, Pipeline rebuilt);
     [[nodiscard]] const Pipeline* pipeline(Handle pipeline) const noexcept;
     [[nodiscard]] std::size_t pipeline_count() const noexcept { return pipelines_.live_count(); }
     /// Write the driver pipeline cache to disk (also done at shutdown).
@@ -132,7 +149,7 @@ private:
     };
     Handle create_texture_impl(std::uint32_t width, std::uint32_t height, TextureFormat format,
                                const std::uint8_t* pixels, std::size_t row_stride,
-                               bool render_target);
+                               bool render_target, bool storage);
 
     void create_samplers();
     void create_pipeline_cache();
@@ -144,6 +161,8 @@ private:
 
     Gpu* gpu_ = nullptr;
     std::uint32_t max_textures_ = 0;
+    std::uint32_t max_storage_ = 0;
+    bool storage_supported_ = false;
     std::array<VkSampler, kSamplerCount> samplers_{};
     VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
     VkDescriptorPool pool_ = VK_NULL_HANDLE;

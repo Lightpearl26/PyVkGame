@@ -44,6 +44,10 @@ public:
     [[nodiscard]] std::uint32_t queue_family() const noexcept { return queue_family_; }
     [[nodiscard]] const DeviceInfo& device_info() const noexcept { return device_info_; }
     [[nodiscard]] bool validation_enabled() const noexcept { return messenger_ != VK_NULL_HANDLE; }
+    /// Storage images (compute writes into textures): unformatted load/store, bindless.
+    [[nodiscard]] bool storage_images() const noexcept { return storage_images_; }
+    /// VK_EXT_debug_utils is enabled: command labels show up in RenderDoc / Nsight.
+    [[nodiscard]] bool debug_labels() const noexcept { return debug_utils_; }
     [[nodiscard]] ValidationStats validation_stats() const noexcept;
 
     void wait_idle() const;
@@ -67,6 +71,8 @@ private:
     std::uint32_t queue_family_ = 0;
     DeviceInfo device_info_;
     bool owns_slot_ = false;
+    bool storage_images_ = false;
+    bool debug_utils_ = false;
     std::atomic<std::uint32_t> validation_errors_{0};
     std::atomic<std::uint32_t> validation_warnings_{0};
 };

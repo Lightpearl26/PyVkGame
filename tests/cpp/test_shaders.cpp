@@ -203,3 +203,61 @@ TEST_CASE("error line numbers match the source file") {
                                                ShaderStage::Fragment, "lines.frag", {{"X", "1"}}),
                         ContainsSubstring("0:4:"));
 }
+
+TEST_CASE("load_file records the file and its includes for hot reload") {
+    const auto dir = temp_dir("pyvkgame_deps_test");
+    std::ofstream(dir / "common.glsl") << "vec4 base() { return vec4(1); }\n";
+    std::ofstream(dir / "fx.frag") << "#version 460\n#include \"common.glsl\"\n#include \"pyvkgame.glsl\"\n"
+                                      "layout(location=0) out vec4 o;\nvoid main() { o = base(); }\n";
+    for (int pass = 0; pass < 2; ++pass) {  // second pass hits the disk cache: deps still known
+        ShaderSystem shaders{dir / "cache"};
+        const ShaderModule m = shaders.load_file(dir / "fx.frag", std::nullopt, {{"X", "1"}});
+        REQUIRE(m.dependencies.size() == 2);  // built-in includes are not files
+        CHECK(m.dependencies[0].filename() == "fx.frag");
+        CHECK(m.dependencies[1].filename() == "common.glsl");
+        CHECK(m.source_path.filename() == "fx.frag");
+        CHECK(m.defines.at("X") == "1");
+        CHECK(m.from_cache == (pass == 1));
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("external compilers are picked by extension") {
+    const auto dir = temp_dir("pyvkgame_external_test");
+    std::ofstream(dir / "fx.frag.slang") << "anything";
+    ShaderSystem shaders{{}};
+    CHECK_THROWS_WITH(shaders.load_file(dir / "fx.frag.slang", std::nullopt),
+                      ContainsSubstring("slangc"));
+    const ShaderModule glsl = shaders.compile_source(
+        "#version 460\nlayout(location=0) out vec4 o;\nvoid main() { o = vec4(1); }",
+        ShaderStage::Fragment, "plain.frag");
+    ShaderStage seen = ShaderStage::Vertex;
+    shaders.register_compiler(".slang", [&](const std::filesystem::path& path, ShaderStage stage,
+                                            const Defines&) {
+        CHECK(path.filename() == "fx.frag.slang");
+        seen = stage;
+        return glsl.spirv;
+    });
+    const ShaderModule m = shaders.load_file(dir / "fx.frag.slang", std::nullopt);
+    CHECK(seen == ShaderStage::Fragment);  // from the .frag in the name
+    CHECK(m.reflection.stage == ShaderStage::Fragment);
+    CHECK(m.dependencies.size() == 1);
+    CHECK(shaders.registered_extensions() == std::vector<std::string>{".slang"});
+    CHECK_THROWS_AS(shaders.register_compiler("slang", nullptr), Error);
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("storage images in set 0 binding 2 fit the layout") {
+    ShaderSystem shaders{{}};
+    const auto m = shaders.compile_source(R"(
+#version 460
+#include "pyvkgame.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant) uniform P { uint dst; } pc;
+void main() { imageStore(pvk_images[pc.dst], ivec2(gl_GlobalInvocationID.xy), vec4(1)); }
+)", ShaderStage::Compute, "write.comp");
+    CHECK(check_layout_compatibility(m.reflection).empty());
+    bool found = false;
+    for (const auto& b : m.reflection.bindings) found |= (b.binding == 2 && b.type == "storage_image");
+    CHECK(found);
+}

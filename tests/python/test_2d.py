@@ -372,4 +372,4 @@ def test_many_sprites_stay_one_draw_call(window, renderer):
     sprites["pos"] = np.random.default_rng(1).random((6000, 2)) * 64
     sprites["size"] = 2
     capture(window, renderer, lambda: renderer.draw_sprites(sprites))
-    assert renderer.frame_stats == {"sprites": 6000, "draw_calls": 2, "passes": 2}
+    assert renderer.frame_stats == {"sprites": 6000, "draw_calls": 2, "passes": 2, "dispatches": 0}

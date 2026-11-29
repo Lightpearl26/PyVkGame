@@ -40,7 +40,22 @@ void barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayo
 }  // namespace
 
 VkFormat to_vk(TextureFormat format) noexcept {
-    return format == TextureFormat::Rgba8Srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+    switch (format) {
+        case TextureFormat::Rgba8Srgb: return VK_FORMAT_R8G8B8A8_SRGB;
+        case TextureFormat::Rgba8Unorm: return VK_FORMAT_R8G8B8A8_UNORM;
+        case TextureFormat::Rgba16Float: return VK_FORMAT_R16G16B16A16_SFLOAT;
+        case TextureFormat::Rgba32Float: return VK_FORMAT_R32G32B32A32_SFLOAT;
+        case TextureFormat::R32Float: return VK_FORMAT_R32_SFLOAT;
+    }
+    return VK_FORMAT_R8G8B8A8_UNORM;
+}
+
+std::uint32_t texel_size(TextureFormat format) noexcept {
+    switch (format) {
+        case TextureFormat::Rgba16Float: return 8;
+        case TextureFormat::Rgba32Float: return 16;
+        default: return 4;
+    }
 }
 
 ResourceManager::ResourceManager(Gpu& gpu, std::filesystem::path pipeline_cache_file)
@@ -128,8 +143,7 @@ void ResourceManager::save_pipeline_cache() noexcept {
     std::filesystem::rename(tmp, pipeline_cache_file_, ec);
 }
 
-Handle ResourceManager::create_graphics_pipeline(const GraphicsPipelineDesc& desc,
-                                                 const std::string& name) {
+Pipeline ResourceManager::build_graphics(const GraphicsPipelineDesc& desc, const std::string& name) {
     Gpu& gpu = this->gpu();
     Pipeline p;
     p.name = name;
@@ -139,11 +153,15 @@ Handle ResourceManager::create_graphics_pipeline(const GraphicsPipelineDesc& des
     p.push_constant_size = std::max(desc.vertex->reflection.push_constant_size,
                                     desc.fragment->reflection.push_constant_size);
     p.handle = build_graphics_pipeline(gpu.device(), pipeline_cache_, pipeline_layout_, desc);
-    return pipelines_.insert(std::move(p));
+    return p;
 }
 
-Handle ResourceManager::create_compute_pipeline(const ShaderModule& module,
-                                                const std::string& name) {
+Handle ResourceManager::create_graphics_pipeline(const GraphicsPipelineDesc& desc,
+                                                 const std::string& name) {
+    return pipelines_.insert(build_graphics(desc, name));
+}
+
+Pipeline ResourceManager::build_compute(const ShaderModule& module, const std::string& name) {
     Gpu& gpu = this->gpu();
     Pipeline p;
     p.name = name;
@@ -152,7 +170,12 @@ Handle ResourceManager::create_compute_pipeline(const ShaderModule& module,
     p.push_constant_size = module.reflection.push_constant_size;
     p.workgroup_size = module.reflection.workgroup_size;
     p.handle = build_compute_pipeline(gpu.device(), pipeline_cache_, pipeline_layout_, module);
-    return pipelines_.insert(std::move(p));
+    return p;
+}
+
+Handle ResourceManager::create_compute_pipeline(const ShaderModule& module,
+                                                const std::string& name) {
+    return pipelines_.insert(build_compute(module, name));
 }
 
 void ResourceManager::destroy_pipeline(Handle pipeline) {
@@ -164,6 +187,17 @@ void ResourceManager::destroy_pipeline(Handle pipeline) {
         vkDestroyPipeline(gpu_->device(), handle, nullptr);
         pipelines_.release(index);
     });
+}
+
+void ResourceManager::replace_pipeline(Handle pipeline, Pipeline rebuilt) {
+    Pipeline* p = pipelines_.get(pipeline);
+    if (p == nullptr) {
+        vkDestroyPipeline(gpu().device(), rebuilt.handle, nullptr);
+        throw Error("Pipeline was released");
+    }
+    const VkPipeline old = p->handle;
+    *p = std::move(rebuilt);
+    gpu_->defer([this, old] { vkDestroyPipeline(gpu_->device(), old, nullptr); });
 }
 
 const Pipeline* ResourceManager::pipeline(Handle pipeline) const noexcept {
@@ -202,8 +236,11 @@ void ResourceManager::create_descriptors() {
     vkGetPhysicalDeviceProperties2(gpu_->context().physical_device(), &props);
     max_textures_ = std::min({kMaxTexturesCap, p12.maxDescriptorSetUpdateAfterBindSampledImages,
                               p12.maxPerStageDescriptorUpdateAfterBindSampledImages});
+    storage_supported_ = gpu_->context().storage_images();
+    max_storage_ = std::min({max_textures_, p12.maxDescriptorSetUpdateAfterBindStorageImages,
+                             p12.maxPerStageDescriptorUpdateAfterBindStorageImages});
 
-    VkDescriptorSetLayoutBinding bindings[2]{};
+    VkDescriptorSetLayoutBinding bindings[3]{};
     bindings[0].binding = 0;
     bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
     bindings[0].descriptorCount = max_textures_;
@@ -213,30 +250,41 @@ void ResourceManager::create_descriptors() {
     bindings[1].descriptorCount = kSamplerCount;
     bindings[1].stageFlags = VK_SHADER_STAGE_ALL;
     bindings[1].pImmutableSamplers = samplers_.data();
+    bindings[2].binding = 2;
+    bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    bindings[2].descriptorCount = std::max<std::uint32_t>(max_storage_, 1);
+    bindings[2].stageFlags = VK_SHADER_STAGE_ALL;
 
-    const VkDescriptorBindingFlags flags[2] = {
-        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT, 0};
+    // Storage images are written after bind only when the device supports it; otherwise the
+    // binding exists but stays empty (partially bound).
+    const VkDescriptorBindingFlags storage_flags =
+        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+        (storage_supported_ ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT : 0);
+    const VkDescriptorBindingFlags flags[3] = {
+        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT, 0,
+        storage_flags};
     VkDescriptorSetLayoutBindingFlagsCreateInfo flag_info{};
     flag_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
-    flag_info.bindingCount = 2;
+    flag_info.bindingCount = 3;
     flag_info.pBindingFlags = flags;
 
     VkDescriptorSetLayoutCreateInfo layout{};
     layout.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
     layout.pNext = &flag_info;
     layout.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
-    layout.bindingCount = 2;
+    layout.bindingCount = 3;
     layout.pBindings = bindings;
     check(vkCreateDescriptorSetLayout(gpu_->device(), &layout, nullptr, &set_layout_),
           "vkCreateDescriptorSetLayout");
 
-    const VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, max_textures_},
-                                           {VK_DESCRIPTOR_TYPE_SAMPLER, kSamplerCount}};
+    const VkDescriptorPoolSize sizes[3] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, max_textures_},
+                                           {VK_DESCRIPTOR_TYPE_SAMPLER, kSamplerCount},
+                                           {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, bindings[2].descriptorCount}};
     VkDescriptorPoolCreateInfo pool{};
     pool.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     pool.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
     pool.maxSets = 1;
-    pool.poolSizeCount = 2;
+    pool.poolSizeCount = 3;
     pool.pPoolSizes = sizes;
     check(vkCreateDescriptorPool(gpu_->device(), &pool, nullptr, &pool_), "vkCreateDescriptorPool");
 
@@ -301,23 +349,37 @@ GpuBuffer ResourceManager::stage_pixels(std::uint32_t width, std::uint32_t heigh
 Handle ResourceManager::create_texture(std::uint32_t width, std::uint32_t height,
                                        TextureFormat format, const std::uint8_t* pixels,
                                        std::size_t row_stride) {
-    return create_texture_impl(width, height, format, pixels, row_stride, false);
+    if (format != TextureFormat::Rgba8Srgb && format != TextureFormat::Rgba8Unorm)
+        throw Error("Pixel textures are RGBA8; use create_storage_texture for float formats");
+    return create_texture_impl(width, height, format, pixels, row_stride, false, false);
 }
 
 Handle ResourceManager::create_render_target(std::uint32_t width, std::uint32_t height) {
-    return create_texture_impl(width, height, TextureFormat::Rgba8Srgb, nullptr, 0, true);
+    return create_texture_impl(width, height, TextureFormat::Rgba8Srgb, nullptr, 0, true, false);
+}
+
+Handle ResourceManager::create_storage_texture(std::uint32_t width, std::uint32_t height,
+                                               TextureFormat format) {
+    if (!storage_supported_)
+        throw Error("This GPU does not support storage images without a format qualifier");
+    if (format == TextureFormat::Rgba8Srgb)
+        throw Error("Storage textures can't be sRGB: use RGBA8 (unorm) or a float format");
+    if (textures_.next_index() >= max_storage_)
+        throw Error("Too many storage textures (index limit " + std::to_string(max_storage_) + ")");
+    return create_texture_impl(width, height, format, nullptr, 0, false, true);
 }
 
 Handle ResourceManager::create_texture_impl(std::uint32_t width, std::uint32_t height,
                                             TextureFormat format, const std::uint8_t* pixels,
-                                            std::size_t row_stride, bool render_target) {
+                                            std::size_t row_stride, bool render_target,
+                                            bool storage) {
     Gpu& gpu = this->gpu();
     if (width == 0 || height == 0) throw Error("Texture size must be at least 1×1");
     if (textures_.next_index() >= max_textures_)
         throw Error("Too many textures (limit " + std::to_string(max_textures_) + ")");
 
     Texture tex;
-    tex.info = {width, height, format, 0, render_target};
+    tex.info = {width, height, format, 0, render_target, storage};
 
     VkImageCreateInfo image{};
     image.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -331,6 +393,7 @@ Handle ResourceManager::create_texture_impl(std::uint32_t width, std::uint32_t h
     image.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     if (render_target) image.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (storage) image.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     image.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     tex.image = gpu.create_image(image);
 
@@ -355,16 +418,22 @@ Handle ResourceManager::create_texture_impl(std::uint32_t width, std::uint32_t h
 
     VkDescriptorImageInfo image_info{};
     image_info.imageView = stored.view;
-    image_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    VkWriteDescriptorSet write{};
-    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    write.dstSet = set_;
-    write.dstBinding = 0;
-    write.dstArrayElement = handle.index;
-    write.descriptorCount = 1;
-    write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-    write.pImageInfo = &image_info;
-    vkUpdateDescriptorSets(gpu.device(), 1, &write, 0, nullptr);
+    image_info.imageLayout =
+        storage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkWriteDescriptorSet writes[2]{};
+    writes[0].sType = writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[0].dstSet = writes[1].dstSet = set_;
+    writes[0].dstBinding = 0;
+    writes[0].dstArrayElement = handle.index;
+    writes[0].descriptorCount = 1;
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    writes[0].pImageInfo = &image_info;
+    writes[1].dstBinding = 2;
+    writes[1].dstArrayElement = handle.index;
+    writes[1].descriptorCount = 1;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[1].pImageInfo = &image_info;
+    vkUpdateDescriptorSets(gpu.device(), storage ? 2 : 1, writes, 0, nullptr);
 
     uploads_.push_back({handle, staging});
     return handle;
@@ -376,6 +445,7 @@ void ResourceManager::update_texture(Handle texture, const std::uint8_t* pixels,
     const Texture* tex = textures_.get(texture);
     if (tex == nullptr) throw Error("Texture was destroyed");
     if (pixels == nullptr) throw Error("update_texture needs pixel data");
+    if (texel_size(tex->info.format) != 4) throw Error("Only RGBA8 textures can be updated from pixels");
     uploads_.push_back({texture, stage_pixels(tex->info.width, tex->info.height, pixels, row_stride)});
 }
 
@@ -479,11 +549,15 @@ void ResourceManager::record_uploads(VkCommandBuffer cmd, std::uint64_t submit_v
             vkCmdClearColorImage(cmd, tex->image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                  &transparent, 1, &range);
         }
-        barrier(cmd, tex->image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
-                VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        tex->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        const VkImageLayout final_layout = tex->info.storage
+                                               ? VK_IMAGE_LAYOUT_GENERAL
+                                               : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        barrier(cmd, tex->image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, final_layout,
+                VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                    VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        tex->layout = final_layout;
     }
     uploads_.clear();
 }

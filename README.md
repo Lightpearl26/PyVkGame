@@ -3,11 +3,12 @@
 A GPU-first graphics library for Python games. The core is native C++20 on
 Vulkan 1.3; the API is Python (nanobind bindings).
 
-> **Status: v2 rewrite in progress** (branch `v2`), milestone **M4** done:
-> a complete 2D game toolkit. It has a fixed logical resolution scaled to any window,
-> batched sprites, shapes, text, render targets, a camera and custom GLSL shaders, plus
-> keyboard, mouse, gamepad and text input, rebindable actions and a fixed-timestep app loop.
-> Next: frame graph and effects (M5).
+> **Status: v2 rewrite in progress** (branch `v2`), milestone **M5** done:
+> a complete 2D game toolkit with a shader pipeline for effects. It has a fixed logical
+> resolution scaled to any window, batched sprites, shapes, text, render targets and a
+> camera; keyboard, mouse, gamepad and text input, rebindable actions and a fixed-timestep
+> app loop; plus post-processing effects, compute shaders writing textures, shader hot
+> reload and optional Slang/HLSL front ends. Next: RTX extras (M6).
 > The original pure-Python prototype (0.1) is on `main`.
 
 ## Goals
@@ -66,6 +67,7 @@ directly when you want your own loop.
 
 Demos (each accepts `--frames N` to quit automatically):
 
+- `python examples/effects.py`: a compute-shader game of life drawn under moving sprites, then colour grading and a CRT effect. Shaders hot-reload: edit `examples/shaders/*.frag` or `life.comp` while it runs.
 - `python examples/square.py`: the prototype's square demo on `App`. Move with keyboard, gamepad (analog) or mouse; it also shows text input and the last device used.
 - `python examples/jrpg_bench.py`: a 1080p JRPG-like scene with about 6,000 tiles, 200 animated characters, a typing dialog box and a fade. The overlay shows FPS and timings. `--screenshot out.png` saves the last frame.
 - `python examples/shader_effect.py [image.png]`: a texture drawn through a custom GLSL effect
@@ -221,6 +223,70 @@ Any pipeline can draw into any target, because they all use the same format (RGB
 Layout transitions between passes are automatic. Drawing a target into itself raises an
 error.
 
+### Effects, compute and hot reload (M5)
+
+**Effects.** An effect is a fragment shader drawn over a whole target. It reads a source
+texture and gets `v_uv` at location 0.
+
+```glsl
+// fx/grade.frag
+#version 460
+#include "pyvkgame.glsl"
+layout(location = 0) in vec2 v_uv;
+layout(location = 0) out vec4 o;
+layout(push_constant) uniform P {
+    uint source; uint sampler_index;  // filled in by PyVkGame
+    float time;                       // filled in too
+    float saturation;                 // yours
+} pc;
+void main() { ... pvk_sample(pc.source, pc.sampler_index, v_uv) ... }
+```
+
+```python
+grade = renderer.load_effect("fx/grade.frag")
+grade["saturation"] = 1.3
+renderer.post_effects = [grade, crt]        # applied to the canvas every frame, in order
+renderer.apply(blur, source=minimap)        # or once, into the current target
+```
+
+Push-constant members with these names are filled in automatically: `source` (input
+texture index), `sampler_index`, `source_size`, `resolution` (target size), `time`
+(seconds) and `frame`. Everything else comes from `effect[name] = value`. The post chain
+ping-pongs between two render targets of the logical size, and the result is what the
+window shows.
+
+**Compute and storage textures.** `renderer.create_storage_texture(w, h, format)` (RGBA8,
+RGBA16F, RGBA32F or R32F) creates a texture that compute shaders write with
+`imageStore(pvk_images[index], ...)` and that sprites and effects can sample. Dispatches now
+run **in submission order**, interleaved with drawing. Barriers are inserted for you, so a
+dispatch can read a target drawn just before it, and a sprite drawn after a dispatch sees
+its output.
+
+```python
+life = renderer.create_compute_pipeline("life.comp")
+renderer.dispatch_for(life, width, height, push={"src": a, "dst": b})  # workgroups computed for you
+renderer.draw_sprite(b, 0, 0, 1280, 720)
+```
+
+**Hot reload.** Pipelines and effects built from files remember how they were made. When a
+shader file or **any file it includes** changes, `renderer.reload_shaders()` rebuilds them
+in place, so your Python objects keep working. Set `Renderer(hot_reload=True)`, or
+`renderer.hot_reload = True`, to check every 0.25 s. If the new code doesn't compile, the
+previous pipeline stays active and `renderer.shader_errors` holds the message with file
+and line.
+
+**Slang and HLSL (optional).** Install the Vulkan SDK, which ships `slangc` and `dxc`, or put
+those tools on PATH, or set `PYVKGAME_SLANGC` / `PYVKGAME_DXC`, then call
+`pyvkgame.compilers.enable(renderer)`. Files named `x.frag.slang` or `x.comp.hlsl` then load
+like GLSL ones. Include `pyvkgame.slang` / `pyvkgame.hlsl` for the bindless arrays; they
+ship in the package. Any other front end can be plugged in with
+`renderer.register_compiler(".ext", compile)`, where `compile(path, stage, defines)` returns
+SPIR-V bytes.
+
+**Debug labels.** `with renderer.debug_group("map"): ...` labels the GPU work inside it, and
+the label shows up in RenderDoc, Nsight and validation messages. `renderer.frame_stats`
+also counts `dispatches`.
+
 ### Textures, shaders and pipelines (M2)
 
 ```python
@@ -255,7 +321,8 @@ Custom pipelines (`create_pipeline`) draw into the current target (the canvas by
 default), interleaved with sprites in submission order.
 
 - **One layout for every shader.** Set 0 holds `pvk_textures[]` (every texture, by
-  index) and `pvk_samplers[6]` (nearest/linear × clamp/repeat/mirror). Each draw gets up to
+  index), `pvk_samplers[6]` (nearest/linear × clamp/repeat/mirror) and `pvk_images[]`
+  (storage textures, same index). Each draw gets up to
   128 bytes of push constants. Other descriptor sets and vertex attributes are rejected with
   a clear message: fetch data with `gl_VertexIndex` and buffer references instead.
 - **Buffers through device addresses.** `renderer.create_buffer(size)` gives a host-mapped
@@ -295,7 +362,11 @@ default), interleaved with sprites in submission order.
 | `Buffer` | `size`, `address`, `write(data, offset)`, `read(size, offset)`, `release()` |
 | `Shader` | `name`, `stage`, `from_cache`, `push_constants`, `push_constant_size`, `bindings`, `workgroup_size`, `spirv` |
 | `Pipeline` | `name`, `compute`, `push_constants`, `push_constant_size`, `workgroup_size`, `pack(values)`, `release()` |
-| Enums and constants | `BlendMode` (NONE, ALPHA, PREMULTIPLIED, ADDITIVE, MULTIPLY), `ScaleMode`, `TextAlign`, `Topology`, `ShaderStage`, `Filter`, `Wrap`, `sampler_index(filter, wrap)`, `WHITE_TEXTURE`, `MISSING_TEXTURE` |
+| `Renderer` (M5) | `load_effect(fragment, blend, filter, name)`, `apply(effect, source, params)`, `post_effects`, `create_storage_texture(w, h, format)`, `storage_textures_supported`, `dispatch_for(pipeline, w, h, d, push)`, `reload_shaders()`, `hot_reload`, `shader_errors`, `register_compiler(ext, fn)`, `unregister_compiler`, `compiler_extensions`, `debug_group(name)`, `time` |
+| `Effect` | `effect[name] = value`, `params`, `filter`, `pipeline`, `push_constants` |
+| `Texture` (M5) | `format`, `render_target`, `storage` |
+| `pyvkgame.compilers` | `enable(renderer)`, `find_slangc()`, `find_dxc()`, `slang_compiler(path)`, `hlsl_compiler(path)`, `INCLUDE_DIR`, `CompilerError` |
+| Enums and constants | `TextureFormat` (RGBA8_SRGB, RGBA8, RGBA16F, RGBA32F, R32F), `BlendMode` (NONE, ALPHA, PREMULTIPLIED, ADDITIVE, MULTIPLY), `ScaleMode`, `TextAlign`, `Topology`, `ShaderStage`, `Filter`, `Wrap`, `sampler_index(filter, wrap)`, `WHITE_TEXTURE`, `MISSING_TEXTURE` |
 
 Type stubs (`_core.pyi`) are generated at build time, so editors and mypy see the whole API.
 | `Window` (M4) | `keyboard`, `mouse`, `gamepad(i)`, `gamepads`, `events`, `gamepad_deadzone`, `focused`, `cursor_mode`, `clipboard`, `cancel_close()`, `inject_key/text/mouse_button/mouse_move/scroll/focus`, `set_virtual_gamepad`, `clear_virtual_gamepad` |
@@ -376,12 +447,12 @@ Native core modules:
 | `memory/gpu` | VMA allocator, buffers/images, GPU timeline semaphore, deferred deletion |
 | `resources/resources` | Textures, buffers, samplers, bindless descriptor set, uploads, pipelines, pipeline cache |
 | `resources/image_loader` | stb_image decoding to RGBA8 |
-| `shader/*` | Compiler interface, glslang plugin (includes, defines), SPIR-V disk cache, SPIRV-Reflect reflection, layout checks |
+| `shader/*` | Compiler interface, glslang plugin (includes, defines, dependency tracking), external compiler registry, SPIR-V disk cache, SPIRV-Reflect reflection, layout checks |
 | `pipeline/pipeline` | Graphics (dynamic rendering, blend modes) and compute pipeline builder |
 | `render2d/scaling` | Logical size → window viewport (fit / integer / stretch), coordinate mapping |
 | `render2d/sprite_batch` | 64-byte sprite records, per-frame instance buffers |
 | `render2d/font` | FreeType faces, on-demand glyph atlas, kerning, wrapping, alignment |
-| `frame/renderer` | Frames in flight (2). Each frame records uploads, then compute, then passes per target (sprite runs and custom draws), then the present pass that scales the canvas into the window, then optional capture. Also swapchain rebuilds. |
+| `frame/renderer` | Frames in flight (2). Each frame records uploads, then every command in submission order: passes per target (sprite runs, custom draws, effects) and compute dispatches, with automatic barriers. Then the post-effect chain, the present pass that scales the result into the window, and optional capture. Also swapchain rebuilds, reloadable pipeline recipes and debug labels. |
 
 Built-in shaders (`shaders/builtin/`: fullscreen triangle, sprites, present pass) are
 compiled to SPIR-V at build time and embedded, along with `shaders/include/pyvkgame.glsl`.
@@ -395,13 +466,15 @@ compiled to SPIR-V at build time and embedded, along with `shaders/include/pyvkg
 | M2 ✅ | Memory (VMA), textures, bindless heap, shader compiler plugins, pipelines |
 | M3 ✅ | 2D renderer: sprite batch, atlas, text, render targets, logical resolution |
 | M4 ✅ | Input (gamepad, text, action map), app loop |
-| M5 | Frame graph and custom effects with hot reload, Slang and HLSL plugins |
+| M5 ✅ | Effects and post chain, compute with storage textures in submission order, hot reload, Slang and HLSL plugins |
 | M6 | DLSS (Streamline) and ray tracing |
 
 ## Known issues
 
 - GitHub Actions doesn't run at the moment (the account is locked for billing), so CI results are unavailable. Everything is tested locally.
 - Gamepads have only been tested through virtual pads so far; real controllers still need a check on hardware.
+- The Slang/HLSL plumbing is tested with a stand-in compiler, not yet with real `slangc`/`dxc`. The include files `pyvkgame.slang` and `pyvkgame.hlsl` are untested.
+- Sync is deliberately coarse: there's a full memory barrier around each dispatch. It is correct, but not as tight as per-resource tracking. There is no reordering or culling of passes yet: commands run in the order you submit them.
 
 - Only one `Renderer` per process for now.
 - Sprites are drawn in submission order: sort them yourself (e.g. by y) when depth matters.

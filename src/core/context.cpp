@@ -162,9 +162,19 @@ void Context::create_instance(const ContextConfig& config, bool validation) {
 
     std::vector<const char*> extensions = Window::required_instance_extensions();
     std::vector<const char*> layers;
-    if (validation) {
-        extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
-        layers.push_back(kValidationLayer);
+    {
+        std::uint32_t count = 0;
+        vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
+        std::vector<VkExtensionProperties> available(count);
+        vkEnumerateInstanceExtensionProperties(nullptr, &count, available.data());
+        debug_utils_ = std::any_of(available.begin(), available.end(), [](const auto& e) {
+            return std::strcmp(e.extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME) == 0;
+        });
+    }
+    if (validation) layers.push_back(kValidationLayer);
+    if (debug_utils_ || validation) {
+        extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);  // labels for GPU debuggers
+        debug_utils_ = true;
     }
 
     VkApplicationInfo app{};
@@ -250,6 +260,18 @@ void Context::pick_physical_device(const ContextConfig& config) {
 }
 
 void Context::create_device() {
+    // Optional features: query, then enable what the device has.
+    VkPhysicalDeviceVulkan12Features s12{};
+    s12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    VkPhysicalDeviceFeatures2 supported{};
+    supported.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    supported.pNext = &s12;
+    vkGetPhysicalDeviceFeatures2(physical_device_, &supported);
+    storage_images_ = supported.features.shaderStorageImageReadWithoutFormat &&
+                      supported.features.shaderStorageImageWriteWithoutFormat &&
+                      s12.shaderStorageImageArrayNonUniformIndexing &&
+                      s12.descriptorBindingStorageImageUpdateAfterBind;
+
     VkPhysicalDeviceVulkan13Features f13{};
     f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
     f13.dynamicRendering = VK_TRUE;
@@ -266,10 +288,18 @@ void Context::create_device() {
     f12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
     f12.bufferDeviceAddress = VK_TRUE;
     f12.timelineSemaphore = VK_TRUE;
+    if (storage_images_) {
+        f12.shaderStorageImageArrayNonUniformIndexing = VK_TRUE;
+        f12.descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;
+    }
 
     VkPhysicalDeviceFeatures2 features{};
     features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     features.pNext = &f12;
+    if (storage_images_) {
+        features.features.shaderStorageImageReadWithoutFormat = VK_TRUE;
+        features.features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
+    }
 
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo queue_info{};

@@ -19,9 +19,13 @@ using namespace nb::literals;
 
 namespace {
 
+}  // namespace
+
 std::string to_path(nb::handle obj) {
     return nb::cast<std::string>(nb::module_::import_("os").attr("fspath")(obj));
 }
+
+namespace {
 
 pvk::Defines to_defines(const std::optional<nb::dict>& defines) {
     pvk::Defines out;
@@ -33,9 +37,18 @@ pvk::Defines to_defines(const std::optional<nb::dict>& defines) {
     return out;
 }
 
+}  // namespace
+
 std::shared_ptr<pvk::ShaderModule> resolve_shader(pvk::Renderer& r, nb::handle obj,
                                                   pvk::ShaderStage expected) {
-    if (nb::isinstance<PyShader>(obj)) return nb::cast<PyShader&>(obj).module;
+    if (nb::isinstance<PyShader>(obj)) {
+        auto module = nb::cast<PyShader&>(obj).module;
+        if (module->reflection.stage != expected) {
+            throw pvk::Error(module->name + " is a " + pvk::stage_name(module->reflection.stage) +
+                             " shader, expected " + pvk::stage_name(expected));
+        }
+        return module;
+    }
     auto module = r.shaders().load_file(to_path(obj), std::nullopt);
     if (module.reflection.stage != expected) {
         throw pvk::Error(module.name + " is a " + pvk::stage_name(module.reflection.stage) +
@@ -43,6 +56,8 @@ std::shared_ptr<pvk::ShaderModule> resolve_shader(pvk::Renderer& r, nb::handle o
     }
     return std::make_shared<pvk::ShaderModule>(std::move(module));
 }
+
+namespace {
 
 using PixelArray = nb::ndarray<const std::uint8_t, nb::ndim<3>, nb::c_contig, nb::device::cpu>;
 
@@ -65,13 +80,14 @@ nb::object capture_to_numpy(pvk::Capture&& capture) {
 }  // namespace
 
 void bind_renderer(nb::module_& m) {
-    auto cls = nb::class_<pvk::Renderer>(m, "Renderer", "Vulkan renderer bound to one window.");
+    auto cls = nb::class_<pvk::Renderer>(m, "Renderer", "Vulkan renderer bound to one window.",
+                                         nb::dynamic_attr());
     cls.def(
             "__init__",
             [](pvk::Renderer* self, pvk::Window& window, bool vsync, std::optional<bool> validation,
                std::optional<std::string> device, std::string app_name, nb::object cache_dir,
                std::optional<std::pair<std::uint32_t, std::uint32_t>> logical_size,
-               pvk::ScaleMode scale_mode, pvk::Filter scale_filter) {
+               pvk::ScaleMode scale_mode, pvk::Filter scale_filter, bool hot_reload) {
                 pvk::RendererConfig config;
                 config.logical_size = logical_size;
                 config.scale_mode = scale_mode;
@@ -82,11 +98,12 @@ void bind_renderer(nb::module_& m) {
                 config.context.app_name = std::move(app_name);
                 if (!cache_dir.is_none()) config.cache_dir = std::filesystem::path(to_path(cache_dir));
                 new (self) pvk::Renderer(window, config);
+                self->set_auto_reload(hot_reload);
             },
             "window"_a, "vsync"_a = true, "validation"_a = nb::none(), "device"_a = nb::none(),
             "app_name"_a = "PyVkGame", "cache_dir"_a = nb::none(), "logical_size"_a = nb::none(),
             "scale_mode"_a = pvk::ScaleMode::Fit, "scale_filter"_a = pvk::Filter::Linear,
-            nb::keep_alive<1, 2>(),
+            "hot_reload"_a = false, nb::keep_alive<1, 2>(),
             "logical_size: canvas size the game draws in, e.g. (1920, 1080); None follows the "
             "window. cache_dir: shader/pipeline cache folder (None = default, '' = disabled).")
         // ---- frame loop
@@ -95,6 +112,7 @@ void bind_renderer(nb::module_& m) {
         .def(
             "end_frame",
             [](pvk::Renderer& r, bool capture) -> nb::object {
+                if (!r.closed()) prepare_post_effects(r);
                 std::optional<pvk::Capture> result;
                 {
                     nb::gil_scoped_release release;
@@ -126,7 +144,8 @@ void bind_renderer(nb::module_& m) {
                 r.dispatch(pipeline.handle, x, y, z, bytes);
             },
             "pipeline"_a, "x"_a, "y"_a = 1, "z"_a = 1, "push"_a = nb::none(),
-            "Queue a compute dispatch (workgroup counts). Runs before this frame's draws.")
+            "Queue a compute dispatch (workgroup counts). Runs in submission order, between "
+             "the draws queued before and after it (barriers are automatic).")
         .def("wait_idle", &pvk::Renderer::wait_idle, nb::call_guard<nb::gil_scoped_release>(),
              "Wait for the GPU to finish all submitted work.")
         // ---- resources
@@ -190,37 +209,34 @@ void bind_renderer(nb::module_& m) {
             [](pvk::Renderer& r, nb::handle fragment, nb::handle vertex, pvk::BlendMode blend,
                pvk::Topology topology, std::optional<std::string> name) {
                 auto fs = resolve_shader(r, fragment, pvk::ShaderStage::Fragment);
-                std::shared_ptr<pvk::ShaderModule> vs_owned;
-                const pvk::ShaderModule* vs = nullptr;
-                if (vertex.is_none()) {
-                    vs = &r.fullscreen_vertex_shader();
-                } else {
-                    vs_owned = resolve_shader(r, vertex, pvk::ShaderStage::Vertex);
-                    vs = vs_owned.get();
-                }
-                pvk::GraphicsPipelineDesc desc;
-                desc.vertex = vs;
-                desc.fragment = fs.get();
-                desc.color_format = pvk::kTargetFormat;
-                desc.blend = blend;
-                desc.topology = topology;
+                std::shared_ptr<pvk::ShaderModule> vs;
+                if (!vertex.is_none()) vs = resolve_shader(r, vertex, pvk::ShaderStage::Vertex);
+                const std::string label = name.value_or(fs->name);
                 auto& rm = r.resources();
-                return new PyPipeline{rm, rm->create_graphics_pipeline(desc, name.value_or(fs->name))};
+                return new PyPipeline{rm, r.create_pipeline(fs, vs, blend, topology, label)};
             },
             "fragment"_a, "vertex"_a = nb::none(), "blend"_a = pvk::BlendMode::Alpha,
             "topology"_a = pvk::Topology::Triangles, "name"_a = nb::none(),
             nb::rv_policy::take_ownership,
             "Build a graphics pipeline that draws into the canvas or a render target. fragment/vertex: Shader objects "
             "or file paths. Without a vertex shader, a fullscreen triangle is used "
-            "(draw with vertex_count=3; the fragment shader receives v_uv at location 0).")
+            "(draw with vertex_count=3; the fragment shader receives v_uv at location 0). "
+            "Pipelines built from files are rebuilt by reload_shaders() when the files change.")
         .def(
             "create_compute_pipeline",
             [](pvk::Renderer& r, nb::handle shader, std::optional<std::string> name) {
                 auto cs = resolve_shader(r, shader, pvk::ShaderStage::Compute);
                 auto& rm = r.resources();
-                return new PyPipeline{rm, rm->create_compute_pipeline(*cs, name.value_or(cs->name))};
+                return new PyPipeline{rm, r.create_compute_pipeline(cs, name.value_or(cs->name))};
             },
             "shader"_a, "name"_a = nb::none(), nb::rv_policy::take_ownership)
+        .def("reload_shaders", &pvk::Renderer::reload_shaders, nb::call_guard<nb::gil_scoped_release>(),
+             "Rebuild pipelines whose shader files or includes changed. Returns how many were "
+             "rebuilt; a failed build keeps the previous pipeline (see shader_errors).")
+        .def_prop_rw("hot_reload", &pvk::Renderer::auto_reload, &pvk::Renderer::set_auto_reload,
+                     "Check shader files for changes every 0.25 s in begin_frame().")
+        .def_prop_ro("shader_errors", &pvk::Renderer::shader_errors,
+                     "'name: message' for each pipeline whose last reload failed.")
         // ---- state and stats
         .def_prop_rw("vsync", &pvk::Renderer::vsync, &pvk::Renderer::set_vsync)
         .def_prop_ro("swapchain_size",
@@ -254,6 +270,7 @@ void bind_renderer(nb::module_& m) {
         .def("__enter__", [](pvk::Renderer& r) -> pvk::Renderer& { return r; }, nb::rv_policy::reference)
         .def("__exit__", [](pvk::Renderer& r, nb::args) { r.close(); });
     bind_renderer_2d(cls);
+    bind_effects(m, cls);
 }
 
 }  // namespace pvkpy

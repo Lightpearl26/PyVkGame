@@ -1,6 +1,6 @@
 """PyVkGame — GPU-first Vulkan graphics library (native C++ core, Python API)."""
 
-from . import keys
+from . import compilers, keys
 from ._core import (
     MISSING_TEXTURE,
     MOD_ALT,
@@ -15,6 +15,7 @@ from ._core import (
     Camera,
     CursorMode,
     DeviceInfo,
+    Effect,
     Event,
     EventType,
     Filter,
@@ -34,6 +35,7 @@ from ._core import (
     ShaderStage,
     TextAlign,
     Texture,
+    TextureFormat,
     Topology,
     Window,
     WindowMode,
@@ -63,6 +65,9 @@ __all__ = [
     "MOD_SHIFT",
     "MOD_SUPER",
     "ActionMap",
+    "Effect",
+    "TextureFormat",
+    "compilers",
     "App",
     "CursorMode",
     "Event",

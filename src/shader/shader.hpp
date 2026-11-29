@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -60,14 +61,24 @@ std::string check_layout_compatibility(const ShaderReflection& reflection);
 
 // ---- compiled module -----------------------------------------------------------
 
+using Defines = std::map<std::string, std::string>;
+
 struct ShaderModule {
     std::string name;  ///< file path or user label, for messages
     std::vector<std::uint32_t> spirv;
     ShaderReflection reflection;
     bool from_cache = false;
+    // Where it came from, for hot reload (empty source_path: not reloadable).
+    std::filesystem::path source_path;
+    std::optional<ShaderStage> forced_stage;
+    Defines defines;
+    std::vector<std::filesystem::path> dependencies;  ///< the file and everything it includes
 };
 
-using Defines = std::map<std::string, std::string>;
+/// External front end: compile `path` for `stage` with `defines` and return SPIR-V words.
+/// Throws pvk::Error with the compiler's messages on failure.
+using ExternalCompileFn = std::function<std::vector<std::uint32_t>(
+    const std::filesystem::path& path, ShaderStage stage, const Defines& defines)>;
 
 /// A front end turning shader source into SPIR-V (glslang built in; Slang/DXC in M5).
 class ShaderCompiler {
@@ -76,10 +87,12 @@ public:
     [[nodiscard]] virtual std::string name() const = 0;
     /// Text identifying compiler + settings, part of the cache key.
     [[nodiscard]] virtual std::string version_tag() const = 0;
-    /// Expand includes/defines. Its output is hashed for the cache key.
+    /// Expand includes/defines. Its output is hashed for the cache key. Included files are
+    /// appended to `dependencies` when given.
     virtual std::string preprocess(const std::string& source, ShaderStage stage,
                                    const std::string& name, const std::filesystem::path& dir,
-                                   const Defines& defines) = 0;
+                                   const Defines& defines,
+                                   std::vector<std::filesystem::path>* dependencies = nullptr) = 0;
     virtual std::vector<std::uint32_t> compile(const std::string& source, ShaderStage stage,
                                                const std::string& name,
                                                const std::filesystem::path& dir,
@@ -102,6 +115,12 @@ public:
                                 const Defines& defines = {});
     ShaderModule from_spirv(std::vector<std::uint32_t> spirv, const std::string& name);
 
+    /// Handle files with `extension` (e.g. ".slang") through an external compiler.
+    /// Results are not cached on disk; only the file itself is watched for hot reload.
+    void register_compiler(const std::string& extension, ExternalCompileFn compile);
+    void unregister_compiler(const std::string& extension);
+    [[nodiscard]] std::vector<std::string> registered_extensions() const;
+
     [[nodiscard]] const std::filesystem::path& cache_dir() const noexcept { return cache_dir_; }
     [[nodiscard]] std::uint32_t cache_hits() const noexcept { return cache_hits_; }
     [[nodiscard]] std::uint32_t compilations() const noexcept { return compilations_; }
@@ -116,6 +135,7 @@ private:
 
     std::filesystem::path cache_dir_;
     std::unique_ptr<ShaderCompiler> glslang_;
+    std::map<std::string, ExternalCompileFn> external_;
     std::uint32_t cache_hits_ = 0;
     std::uint32_t compilations_ = 0;
 };

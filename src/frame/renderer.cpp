@@ -3,6 +3,7 @@
 #include <volk.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -90,6 +91,15 @@ VkClearValue clear_value(const Color& c, bool srgb_target) {
     return v;
 }
 
+double now_seconds() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void write_member(std::uint8_t* push, std::uint32_t push_size, const PushConstantMember& m,
+                  const void* value, std::uint32_t bytes) {
+    if (m.offset + bytes <= push_size) std::memcpy(push + m.offset, value, bytes);
+}
+
 }  // namespace
 
 float srgb_to_linear(float c) noexcept {
@@ -104,6 +114,7 @@ Renderer::Renderer(Window& window, const RendererConfig& config)
       scale_mode_(config.scale_mode),
       scale_filter_(config.scale_filter),
       vsync_(config.vsync) {
+    start_time_ = now_seconds();
     if (logical_size_ && (logical_size_->first == 0 || logical_size_->second == 0))
         throw Error("logical_size must be at least 1×1");
     context_ = std::make_unique<Context>(window_, config.context);
@@ -451,6 +462,173 @@ SpriteInstance* Renderer::push_sprites(std::size_t count) {
     return sprites_.data() + first;
 }
 
+double Renderer::time() const noexcept { return now_seconds() - start_time_; }
+
+// ---------------------------------------------------------------- pipelines and hot reload
+
+namespace {
+std::filesystem::file_time_type mtime(const std::filesystem::path& path) {
+    std::error_code ec;
+    const auto t = std::filesystem::last_write_time(path, ec);
+    return ec ? std::filesystem::file_time_type::min() : t;
+}
+}  // namespace
+
+void Renderer::watch(Recipe& recipe) {
+    recipe.watched.clear();
+    for (const auto& module : {recipe.vertex, recipe.fragment}) {
+        if (!module || module->source_path.empty()) continue;
+        for (const auto& dep : module->dependencies) recipe.watched[dep] = mtime(dep);
+    }
+}
+
+Handle Renderer::create_pipeline(std::shared_ptr<const ShaderModule> fragment,
+                                 std::shared_ptr<const ShaderModule> vertex, BlendMode blend,
+                                 Topology topology, const std::string& name) {
+    if (!fragment) throw Error("create_pipeline needs a fragment shader");
+    GraphicsPipelineDesc desc;
+    desc.vertex = vertex ? vertex.get() : &fullscreen_vertex_shader();
+    desc.fragment = fragment.get();
+    desc.color_format = kTargetFormat;
+    desc.blend = blend;
+    desc.topology = topology;
+    const Handle handle = resources()->create_graphics_pipeline(desc, name);
+    Recipe r{handle, false, std::move(vertex), std::move(fragment), blend, topology, name, {}, {}};
+    watch(r);
+    if (!r.watched.empty()) recipes_.push_back(std::move(r));
+    return handle;
+}
+
+Handle Renderer::create_compute_pipeline(std::shared_ptr<const ShaderModule> compute,
+                                         const std::string& name) {
+    if (!compute) throw Error("create_compute_pipeline needs a compute shader");
+    const Handle handle = resources()->create_compute_pipeline(*compute, name);
+    Recipe r{handle, true, nullptr, std::move(compute), BlendMode::None, Topology::Triangles, name, {}, {}};
+    watch(r);
+    if (!r.watched.empty()) recipes_.push_back(std::move(r));
+    return handle;
+}
+
+bool Renderer::rebuild(Recipe& r) {
+    auto reload = [this](const std::shared_ptr<const ShaderModule>& m)
+        -> std::shared_ptr<const ShaderModule> {
+        if (!m || m->source_path.empty()) return m;
+        return std::make_shared<ShaderModule>(
+            shaders_->load_file(m->source_path, m->forced_stage, m->defines));
+    };
+    try {
+        auto fragment = reload(r.fragment);
+        auto vertex = reload(r.vertex);
+        Pipeline rebuilt;
+        if (r.compute) {
+            rebuilt = resources_->build_compute(*fragment, r.name);
+        } else {
+            GraphicsPipelineDesc desc;
+            desc.vertex = vertex ? vertex.get() : &fullscreen_vertex_shader();
+            desc.fragment = fragment.get();
+            desc.color_format = kTargetFormat;
+            desc.blend = r.blend;
+            desc.topology = r.topology;
+            rebuilt = resources_->build_graphics(desc, r.name);
+        }
+        resources_->replace_pipeline(r.pipeline, std::move(rebuilt));
+        r.fragment = std::move(fragment);
+        r.vertex = std::move(vertex);
+        r.error.clear();
+        watch(r);
+        return true;
+    } catch (const Error& e) {
+        r.error = e.what();
+        std::fprintf(stderr, "[pyvkgame] shader reload failed for %s:\n%s\n", r.name.c_str(), e.what());
+        for (auto& [path, time] : r.watched) time = mtime(path);  // retry on the next change
+        return false;
+    }
+}
+
+std::size_t Renderer::reload_shaders() {
+    if (!resources_) throw Error("Renderer is closed");
+    std::size_t rebuilt = 0;
+    // Drop recipes of released pipelines.
+    std::erase_if(recipes_, [this](const Recipe& r) { return resources_->pipeline(r.pipeline) == nullptr; });
+    for (Recipe& r : recipes_) {
+        const bool changed = std::any_of(r.watched.begin(), r.watched.end(), [](const auto& entry) {
+            return mtime(entry.first) != entry.second;
+        });
+        if (changed && rebuild(r)) ++rebuilt;
+    }
+    return rebuilt;
+}
+
+std::vector<std::string> Renderer::shader_errors() const {
+    std::vector<std::string> out;
+    for (const Recipe& r : recipes_)
+        if (!r.error.empty()) out.push_back(r.name + ": " + r.error);
+    return out;
+}
+
+void Renderer::apply_effect(Handle pipeline, Handle source, std::span<const std::uint8_t> push,
+                            Filter filter) {
+    require_frame("apply()");
+    Command c = make_command(pipeline, false, push);
+    const TextureInfo* src = resources_->texture_info(source);
+    if (src == nullptr) throw Error("Effect source texture was released");
+    const Handle current = target_.is_null() ? canvas_ : target_;
+    if (source == current) throw Error("An effect can't read the target it draws into");
+    c.kind = CommandKind::Effect;
+    c.source = source;
+    c.filter = filter;
+    c.counts = {3, 1, 0};
+    // Magic members are filled at record time; make room for the whole block.
+    c.push_size = std::max(c.push_size, resources_->pipeline(pipeline)->push_constant_size);
+    commands_.push_back(c);
+}
+
+void Renderer::push_label(const std::string& name) {
+    require_frame("debug_group()");
+    Command c;
+    c.kind = CommandKind::PushLabel;
+    c.label = static_cast<std::uint32_t>(labels_.size());
+    labels_.push_back(name);
+    commands_.push_back(c);
+    ++label_depth_;
+}
+
+void Renderer::pop_label_unchecked() {
+    Command c;
+    c.kind = CommandKind::PopLabel;
+    commands_.push_back(c);
+    --label_depth_;
+}
+
+void Renderer::pop_label() {
+    require_frame("debug_group()");
+    if (label_depth_ == 0) throw Error("pop_label() without a matching push_label()");
+    Command c;
+    c.kind = CommandKind::PopLabel;
+    commands_.push_back(c);
+    --label_depth_;
+}
+
+void Renderer::fill_effect_members(const Pipeline& pipeline, std::uint8_t* push,
+                                   std::uint32_t push_size, Handle source, VkExtent2D target,
+                                   Filter filter) const {
+    const TextureInfo* src = resources_->texture_info(source);
+    const std::uint32_t source_index = src ? src->index : ResourceManager::kMissingTexture;
+    const float source_size[2] = {src ? float(src->width) : 1.0f, src ? float(src->height) : 1.0f};
+    const float resolution[2] = {float(target.width), float(target.height)};
+    const float t = static_cast<float>(time());
+    const auto frame = static_cast<std::uint32_t>(frame_count_);
+    const std::uint32_t sampler = sampler_index(filter, Wrap::Clamp);
+    for (const PushConstantMember& m : pipeline.push_constants) {
+        if (m.name == "source" && m.size == 4) write_member(push, push_size, m, &source_index, 4);
+        else if (m.name == "sampler_index" && m.size == 4) write_member(push, push_size, m, &sampler, 4);
+        else if (m.name == "source_size" && m.size == 8) write_member(push, push_size, m, source_size, 8);
+        else if (m.name == "resolution" && m.size == 8) write_member(push, push_size, m, resolution, 8);
+        else if (m.name == "time" && m.size == 4 && m.kind == ScalarKind::Float) write_member(push, push_size, m, &t, 4);
+        else if (m.name == "frame" && m.size == 4 && m.kind != ScalarKind::Float) write_member(push, push_size, m, &frame, 4);
+    }
+}
+
 std::pair<float, float> Renderer::draw_text(Font& font, std::u32string_view text, float x, float y,
                                             const TextOptions& options, std::uint32_t color) {
     require_frame("draw_text()");
@@ -488,6 +666,13 @@ bool Renderer::begin_frame() {
     if (!context_) throw Error("Renderer is closed");
     if (in_frame_) throw Error("begin_frame() called twice without end_frame()");
     if (!ensure_swapchain()) return false;
+    if (auto_reload_) {
+        const double now = now_seconds();
+        if (now - last_reload_check_ >= 0.25) {
+            last_reload_check_ = now;
+            reload_shaders();
+        }
+    }
 
     Frame& f = frames_[current_frame_];
     VkDevice device = context_->device();
@@ -511,37 +696,12 @@ bool Renderer::begin_frame() {
     ensure_canvas();
     commands_.clear();
     sprites_.clear();
+    labels_.clear();
+    label_depth_ = 0;
     target_ = Handle{};
     camera_ = Camera{};
     in_frame_ = true;
     return true;
-}
-
-void Renderer::record_compute(VkCommandBuffer cmd) {
-    const bool has_compute = std::any_of(commands_.begin(), commands_.end(), [](const Command& c) {
-        return c.kind == CommandKind::Dispatch;
-    });
-    if (!has_compute) return;
-    VkDescriptorSet set = resources_->descriptor_set();
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, resources_->pipeline_layout(), 0, 1,
-                            &set, 0, nullptr);
-    VkPipeline bound = VK_NULL_HANDLE;
-    for (const Command& c : commands_) {
-        if (c.kind != CommandKind::Dispatch) continue;
-        const Pipeline* p = resources_->pipeline(c.handle);
-        if (p == nullptr) continue;
-        if (p->handle != bound) {
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->handle);
-            bound = p->handle;
-        }
-        if (c.push_size > 0)
-            vkCmdPushConstants(cmd, resources_->pipeline_layout(), VK_SHADER_STAGE_ALL, 0,
-                               c.push_size, c.push.data());
-        vkCmdDispatch(cmd, c.counts[0], c.counts[1], c.counts[2]);
-    }
-    memory_barrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
-                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                   VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
 }
 
 void Renderer::record_passes(VkCommandBuffer cmd, VkDeviceAddress sprite_address) {
@@ -551,8 +711,10 @@ void Renderer::record_passes(VkCommandBuffer cmd, VkDeviceAddress sprite_address
     Handle current = canvas_;  // the target the next pass renders into
     bool open = false;
     bool canvas_cleared = false;
+    bool compute_set_bound = false;
     VkExtent2D extent{};
     VkPipeline bound = VK_NULL_HANDLE;
+    const bool labels = context_->debug_labels() && vkCmdBeginDebugUtilsLabelEXT != nullptr;
 
     auto end_pass = [&] {
         if (!open) return;
@@ -609,7 +771,58 @@ void Renderer::record_passes(VkCommandBuffer cmd, VkDeviceAddress sprite_address
 
     for (const Command& c : commands_) {
         switch (c.kind) {
-            case CommandKind::Dispatch: break;
+            case CommandKind::Dispatch: {
+                const Pipeline* p = resources_->pipeline(c.handle);
+                if (p == nullptr) break;
+                end_pass();  // compute runs outside render passes, in submission order
+                // Everything recorded before (draws, other dispatches) → this dispatch.
+                memory_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                               VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                               VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+                if (!compute_set_bound) {
+                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set,
+                                            0, nullptr);
+                    compute_set_bound = true;
+                }
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->handle);
+                if (c.push_size > 0)
+                    vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_ALL, 0, c.push_size, c.push.data());
+                vkCmdDispatch(cmd, c.counts[0], c.counts[1], c.counts[2]);
+                // This dispatch's writes → everything after it.
+                memory_barrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                               VK_ACCESS_2_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                               VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+                bound = VK_NULL_HANDLE;
+                ++stats_.dispatches;
+                break;
+            }
+            case CommandKind::PushLabel:
+                if (labels) {
+                    VkDebugUtilsLabelEXT label{};
+                    label.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT;
+                    label.pLabelName = labels_[c.label].c_str();
+                    vkCmdBeginDebugUtilsLabelEXT(cmd, &label);
+                }
+                break;
+            case CommandKind::PopLabel:
+                if (labels) vkCmdEndDebugUtilsLabelEXT(cmd);
+                break;
+            case CommandKind::Effect: {
+                const Pipeline* p = resources_->pipeline(c.handle);
+                if (p == nullptr) break;
+                if (!open) begin_pass(nullptr);
+                if (p->handle != bound) {
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->handle);
+                    bound = p->handle;
+                }
+                std::array<std::uint8_t, 128> push = c.push;
+                fill_effect_members(*p, push.data(), c.push_size, c.source, extent, c.filter);
+                if (c.push_size > 0)
+                    vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_ALL, 0, c.push_size, push.data());
+                vkCmdDraw(cmd, 3, 1, 0, 0);
+                ++stats_.draw_calls;
+                break;
+            }
             case CommandKind::SetTarget:
                 end_pass();
                 current = c.handle.is_null() ? canvas_ : c.handle;
@@ -665,8 +878,80 @@ void Renderer::record_passes(VkCommandBuffer cmd, VkDeviceAddress sprite_address
     }
 }
 
+void Renderer::ensure_post_targets() {
+    const auto [w, h] = logical_size();
+    for (Handle& t : post_targets_) {
+        if (!t.is_null()) {
+            const TextureInfo* info = resources_->texture_info(t);
+            if (info && info->width == w && info->height == h) continue;
+            resources_->destroy_texture(t);
+        }
+        t = resources_->create_render_target(w, h);
+    }
+}
+
+Handle Renderer::record_post_effects(VkCommandBuffer cmd) {
+    if (post_effects_.empty()) return canvas_;
+    ensure_post_targets();
+    VkDescriptorSet set = resources_->descriptor_set();
+    VkPipelineLayout layout = resources_->pipeline_layout();
+    Handle source = canvas_;
+    std::size_t i = 0;
+    for (const PostEffect& effect : post_effects_) {
+        const Pipeline* p = resources_->pipeline(effect.pipeline);
+        if (p == nullptr) continue;
+        if (p->color_format != kTargetFormat || p->compute)
+            throw Error("Post effect '" + p->name + "' is not a fullscreen effect pipeline");
+        const Handle dst = post_targets_[i++ % 2];
+        auto access = resources_->texture_access(dst);
+        const VkExtent2D extent{access->info->width, access->info->height};
+        image_barrier(cmd, access->image, *access->layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0,
+                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        VkRenderingAttachmentInfo color{};
+        color.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        color.imageView = access->view;
+        color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        color.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;  // the effect covers every pixel
+        color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        VkRenderingInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        info.renderArea = {{0, 0}, extent};
+        info.layerCount = 1;
+        info.colorAttachmentCount = 1;
+        info.pColorAttachments = &color;
+        vkCmdBeginRendering(cmd, &info);
+        const VkViewport vp{0.0f, 0.0f, float(extent.width), float(extent.height), 0.0f, 1.0f};
+        const VkRect2D scissor{{0, 0}, extent};
+        vkCmdSetViewport(cmd, 0, 1, &vp);
+        vkCmdSetScissor(cmd, 0, 1, &scissor);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->handle);
+        std::array<std::uint8_t, 128> push{};
+        const std::uint32_t size =
+            std::max<std::uint32_t>(p->push_constant_size, std::uint32_t(effect.push.size()));
+        if (size > kPushConstantSize) throw Error("Post effect push constants exceed 128 bytes");
+        if (!effect.push.empty()) std::memcpy(push.data(), effect.push.data(), effect.push.size());
+        fill_effect_members(*p, push.data(), size, source, extent, effect.filter);
+        if (size > 0) vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_ALL, 0, size, push.data());
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        vkCmdEndRendering(cmd);
+        image_barrier(cmd, access->image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        *access->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        ++stats_.passes;
+        ++stats_.draw_calls;
+        source = dst;
+    }
+    return source;
+}
+
 void Renderer::record_present(VkCommandBuffer cmd, VkImage image, VkImageView view,
-                              VkExtent2D extent) {
+                              VkExtent2D extent, Handle shown) {
     image_barrier(cmd, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
                   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -688,7 +973,7 @@ void Renderer::record_present(VkCommandBuffer cmd, VkImage image, VkImageView vi
     vkCmdBeginRendering(cmd, &info);
 
     const Viewport v = viewport();
-    const TextureInfo* canvas = resources_->texture_info(canvas_);
+    const TextureInfo* canvas = resources_->texture_info(shown);
     if (v.width > 0 && v.height > 0 && canvas != nullptr) {
         const VkViewport vp{float(v.x), float(v.y), float(v.width), float(v.height), 0.0f, 1.0f};
         const VkRect2D scissor{{v.x, v.y}, {v.width, v.height}};
@@ -728,13 +1013,15 @@ std::optional<Capture> Renderer::end_frame(bool capture) {
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(vkBeginCommandBuffer(cmd, &begin), "vkBeginCommandBuffer");
 
-    // 1. Uploads, 2. compute, 3. sprite data, 4. target/canvas passes, 5. window pass.
+    // 1. Uploads, 2. sprite data, 3. passes and dispatches in submission order,
+    // 4. post-processing of the canvas, 5. window pass.
+    while (label_depth_ > 0) pop_label_unchecked();
     resources_->record_uploads(cmd, submit_value);
-    record_compute(cmd);
     const VkDeviceAddress sprite_address =
         sprite_buffers_->upload(current_frame_, sprites_.data(), sprites_.size());
     record_passes(cmd, sprite_address);
-    record_present(cmd, image, swapchain_->view(image_index_), extent);
+    const Handle shown = record_post_effects(cmd);
+    record_present(cmd, image, swapchain_->view(image_index_), extent, shown);
 
     GpuBuffer readback;
     if (capture) {

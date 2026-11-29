@@ -3,9 +3,11 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -56,10 +58,18 @@ struct Capture {
     std::vector<std::uint8_t> rgba;
 };
 
+/// One step of the post-processing chain applied to the canvas before presenting.
+struct PostEffect {
+    Handle pipeline;  ///< fullscreen effect pipeline
+    std::vector<std::uint8_t> push;  ///< user parameters (magic members are filled in)
+    Filter filter = Filter::Linear;  ///< how the effect samples its source
+};
+
 struct FrameStats {
     std::uint32_t sprites = 0;     ///< sprite instances drawn
     std::uint32_t draw_calls = 0;  ///< vkCmdDraw calls (sprite runs + custom draws + present)
-    std::uint32_t passes = 0;      ///< render passes (targets + canvas + window)
+    std::uint32_t passes = 0;      ///< render passes (targets + canvas + post effects + window)
+    std::uint32_t dispatches = 0;  ///< compute dispatches
 };
 
 /// Owns the Vulkan context, GPU memory, resources, shaders, the swapchain and frames.
@@ -93,12 +103,40 @@ public:
     /// Queue a custom draw on the current target (recorded in submission order).
     void draw(Handle pipeline, std::uint32_t vertex_count, std::uint32_t instance_count,
               std::uint32_t first_vertex, std::span<const std::uint8_t> push_constants);
-    /// Queue a compute dispatch; all dispatches run before this frame's draws.
+    /// Queue a compute dispatch; it runs in submission order between draws (with barriers).
     void dispatch(Handle pipeline, std::uint32_t x, std::uint32_t y, std::uint32_t z,
                   std::span<const std::uint8_t> push_constants);
     /// Reserve `count` sprites on the current target with the current camera and blend mode.
     /// The returned pointer is valid until the next push_sprites/draw call.
     SpriteInstance* push_sprites(std::size_t count);
+    // ---- pipelines (reloadable) ------------------------------------------------------
+    /// Graphics pipeline drawing into render targets. `vertex` null → fullscreen triangle.
+    /// Pipelines built from shader files are rebuilt by reload_shaders() when a file changes.
+    Handle create_pipeline(std::shared_ptr<const ShaderModule> fragment,
+                           std::shared_ptr<const ShaderModule> vertex, BlendMode blend,
+                           Topology topology, const std::string& name);
+    Handle create_compute_pipeline(std::shared_ptr<const ShaderModule> compute,
+                                   const std::string& name);
+    /// Rebuild pipelines whose shader files (or includes) changed. Returns how many were
+    /// rebuilt; failures keep the previous pipeline and are listed in shader_errors().
+    std::size_t reload_shaders();
+    void set_auto_reload(bool enabled) noexcept { auto_reload_ = enabled; }
+    [[nodiscard]] bool auto_reload() const noexcept { return auto_reload_; }
+    /// Latest error per failed reload, "name: message" (cleared when the file compiles).
+    [[nodiscard]] std::vector<std::string> shader_errors() const;
+
+    /// Run a fullscreen effect on the current target, reading `source`. Push-constant members
+    /// named source, sampler_index, source_size, resolution, time and frame are filled in.
+    void apply_effect(Handle pipeline, Handle source, std::span<const std::uint8_t> push,
+                      Filter filter);
+    /// Effects applied to the canvas, in order, at end_frame().
+    void set_post_effects(std::vector<PostEffect> effects) { post_effects_ = std::move(effects); }
+    [[nodiscard]] std::size_t post_effect_count() const noexcept { return post_effects_.size(); }
+    /// Debug labels around the commands that follow (RenderDoc, Nsight, validation messages).
+    void push_label(const std::string& name);
+    void pop_label();
+    /// Seconds since the renderer was created (the `time` effect member).
+    [[nodiscard]] double time() const noexcept;
     /// Lay out and queue text with its top-left at (x, y). Returns the layout size.
     std::pair<float, float> draw_text(Font& font, std::u32string_view text, float x, float y,
                                       const TextOptions& options, std::uint32_t color);
@@ -157,7 +195,9 @@ private:
         VkSemaphore image_available = VK_NULL_HANDLE;
         VkFence in_flight = VK_NULL_HANDLE;
     };
-    enum class CommandKind : std::uint8_t { Draw, Dispatch, Sprites, SetTarget, Clear };
+    enum class CommandKind : std::uint8_t {
+        Draw, Dispatch, Sprites, SetTarget, Clear, Effect, PushLabel, PopLabel
+    };
     struct Command {
         CommandKind kind = CommandKind::Draw;
         Handle handle;                          ///< pipeline, or target for SetTarget
@@ -168,8 +208,23 @@ private:
         BlendMode blend = BlendMode::Alpha;
         Camera camera;
         Color color;
+        Handle source;  ///< Effect: texture read
+        Filter filter = Filter::Linear;
+        std::uint32_t label = 0;  ///< PushLabel: index into labels_
     };
     struct PassState;
+    struct Recipe {
+        Handle pipeline;
+        bool compute = false;
+        std::shared_ptr<const ShaderModule> vertex, fragment;  ///< fragment = compute shader
+        BlendMode blend = BlendMode::Alpha;
+        Topology topology = Topology::Triangles;
+        std::string name;
+        std::map<std::filesystem::path, std::filesystem::file_time_type> watched;
+        std::string error;
+    };
+    void watch(Recipe& recipe);
+    bool rebuild(Recipe& recipe);
 
     void create_frames();
     void destroy_frames() noexcept;
@@ -181,9 +236,15 @@ private:
     void ensure_builtin_pipelines();
     Command make_command(Handle pipeline, bool compute, std::span<const std::uint8_t> push);
     void require_frame(const char* what) const;
-    void record_compute(VkCommandBuffer cmd);
     void record_passes(VkCommandBuffer cmd, VkDeviceAddress sprite_address);
-    void record_present(VkCommandBuffer cmd, VkImage image, VkImageView view, VkExtent2D extent);
+    /// Apply post effects to the canvas; returns the texture the present pass should show.
+    Handle record_post_effects(VkCommandBuffer cmd);
+    void record_present(VkCommandBuffer cmd, VkImage image, VkImageView view, VkExtent2D extent,
+                        Handle shown);
+    void fill_effect_members(const Pipeline& pipeline, std::uint8_t* push, std::uint32_t push_size,
+                             Handle source, VkExtent2D target, Filter filter) const;
+    void ensure_post_targets();
+    void pop_label_unchecked();
 
     Window& window_;
     std::unique_ptr<Context> context_;
@@ -204,6 +265,14 @@ private:
     VkFormat present_format_ = VK_FORMAT_UNDEFINED;
 
     Handle canvas_;
+    std::array<Handle, 2> post_targets_{};  ///< ping-pong targets for the post chain
+    std::vector<PostEffect> post_effects_;
+    std::vector<std::string> labels_;
+    std::vector<Recipe> recipes_;
+    bool auto_reload_ = false;
+    double last_reload_check_ = 0.0;
+    int label_depth_ = 0;
+    double start_time_ = 0.0;
     std::optional<std::pair<std::uint32_t, std::uint32_t>> logical_size_;
     ScaleMode scale_mode_ = ScaleMode::Fit;
     Filter scale_filter_ = Filter::Linear;

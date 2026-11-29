@@ -28,10 +28,6 @@ struct PyFont {
     }
 };
 
-std::string to_path(nb::handle obj) {
-    return nb::cast<std::string>(nb::module_::import_("os").attr("fspath")(obj));
-}
-
 /// Colours: (r, g, b[, a]) in 0..1, or 0..255 when they are ints and one exceeds 1, or "#rrggbb[aa]".
 pvk::Color parse_color(nb::handle value) {
     if (PyUnicode_Check(value.ptr())) {
@@ -390,8 +386,9 @@ void bind_renderer_2d(nb::class_<pvk::Renderer>& cls) {
             d["sprites"] = s.sprites;
             d["draw_calls"] = s.draw_calls;
             d["passes"] = s.passes;
+            d["dispatches"] = s.dispatches;
             return d;
-        }, "Counts from the last submitted frame: sprites, draw_calls, passes.");
+        }, "Counts from the last submitted frame: sprites, draw_calls, passes, dispatches.");
 
     cls.def_prop_rw(
         "clear_color",

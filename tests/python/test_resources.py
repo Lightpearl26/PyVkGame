@@ -207,8 +207,9 @@ def test_shader_errors_and_layout_checks(renderer, tmp_path):
     )
     with pytest.raises(PyVkGameError, match="not part of the PyVkGame layout"):
         renderer.create_pipeline(ubo)
-    with pytest.raises(PyVkGameError, match="M5"):
-        renderer.load_shader(tmp_path / "x.slang")
+    (tmp_path / "x.frag.slang").write_text("x")
+    with pytest.raises(PyVkGameError, match="slangc"):
+        renderer.load_shader(tmp_path / "x.frag.slang")
 
 
 def test_shader_files_defines_and_cache(renderer, tmp_path):

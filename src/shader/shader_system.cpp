@@ -200,11 +200,13 @@ std::string check_layout_compatibility(const ShaderReflection& r) {
     for (const auto& b : r.bindings) {
         const bool textures = b.set == 0 && b.binding == 0 && b.type == "sampled_image";
         const bool samplers = b.set == 0 && b.binding == 1 && b.type == "sampler";
-        if (!textures && !samplers) {
+        const bool images = b.set == 0 && b.binding == 2 && b.type == "storage_image";
+        if (!textures && !samplers && !images) {
             return "resource '" + b.name + "' (set " + std::to_string(b.set) + ", binding " +
                    std::to_string(b.binding) + ", " + b.type +
                    ") is not part of the PyVkGame layout. Use #include \"pyvkgame.glsl\" for "
-                   "textures/samplers and buffer references (push constants) for buffers";
+                   "textures/samplers/storage images and buffer references (push constants) "
+                   "for buffers";
         }
     }
     if (r.vertex_inputs > 0) {
@@ -234,22 +236,64 @@ ShaderSystem::ShaderSystem(std::filesystem::path cache_dir)
 
 ShaderSystem::~ShaderSystem() = default;
 
+void ShaderSystem::register_compiler(const std::string& extension, ExternalCompileFn compile) {
+    if (extension.empty() || extension[0] != '.') throw Error("Extensions start with a dot, e.g. '.slang'");
+    external_[extension] = std::move(compile);
+}
+
+void ShaderSystem::unregister_compiler(const std::string& extension) { external_.erase(extension); }
+
+std::vector<std::string> ShaderSystem::registered_extensions() const {
+    std::vector<std::string> out;
+    for (const auto& [ext, fn] : external_) out.push_back(ext);
+    return out;
+}
+
 ShaderModule ShaderSystem::load_file(const std::filesystem::path& path,
                                      std::optional<ShaderStage> stage, const Defines& defines) {
+    const std::filesystem::path absolute = std::filesystem::absolute(path).lexically_normal();
     const std::string ext = path.extension().string();
-    if (ext == ".spv") return from_spirv(words_from_bytes(read_file(path), path.string()), path.string());
-    if (ext == ".hlsl" || ext == ".slang") {
-        throw Error("No compiler plugin for '" + ext + "' files yet (Slang/HLSL arrive in M5): " +
-                    path.string());
+    ShaderModule module;
+    if (ext == ".spv") {
+        module = from_spirv(words_from_bytes(read_file(path), path.string()), path.string());
+    } else if (auto it = external_.find(ext); it != external_.end()) {
+        // Stage from the name (x.frag.slang / x.ps.hlsl) or the caller.
+        std::optional<ShaderStage> resolved = stage ? stage : stage_from_path(path.stem());
+        if (!resolved) {
+            const std::string stem = path.stem().extension().string();
+            if (stem == ".ps" || stem == ".pixel") resolved = ShaderStage::Fragment;
+            else if (stem == ".vs") resolved = ShaderStage::Vertex;
+            else if (stem == ".cs") resolved = ShaderStage::Compute;
+        }
+        if (!resolved) {
+            throw Error("Cannot tell the shader stage of " + path.string() +
+                        " (name it x.frag" + ext + " / x.vert" + ext + " / x.comp" + ext +
+                        ", or pass stage=...)");
+        }
+        if (!std::filesystem::exists(path)) throw Error("Cannot open shader file: " + path.string());
+        module = from_spirv(it->second(absolute, *resolved, defines), path.string());
+        if (module.reflection.stage != *resolved) throw Error("Stage mismatch for " + path.string());
+        ++compilations_;
+    } else if (ext == ".hlsl" || ext == ".slang") {
+        throw Error("No compiler for '" + ext + "' files: install " +
+                    (ext == ".slang" ? std::string("slangc") : std::string("dxc")) +
+                    " (Vulkan SDK) and call pyvkgame.compilers.enable(renderer), or set "
+                    "PYVKGAME_SLANGC / PYVKGAME_DXC: " + path.string());
+    } else {
+        const auto resolved = stage ? stage : stage_from_path(path);
+        if (!resolved) {
+            throw Error("Cannot tell the shader stage of " + path.string() +
+                        " (use .vert/.frag/.comp or pass stage=...)");
+        }
+        const std::string source = read_file(path);
+        module = compile_with(*glslang_, source, *resolved, path.string(), absolute.parent_path(),
+                              defines);
     }
-    const auto resolved = stage ? stage : stage_from_path(path);
-    if (!resolved) {
-        throw Error("Cannot tell the shader stage of " + path.string() +
-                    " (use .vert/.frag/.comp or pass stage=...)");
-    }
-    const std::string source = read_file(path);
-    return compile_with(*glslang_, source, *resolved, path.string(),
-                        std::filesystem::absolute(path).parent_path(), defines);
+    module.source_path = absolute;
+    module.forced_stage = stage;
+    module.defines = defines;
+    module.dependencies.insert(module.dependencies.begin(), absolute);
+    return module;
 }
 
 ShaderModule ShaderSystem::compile_source(const std::string& source, ShaderStage stage,
@@ -269,7 +313,8 @@ ShaderModule ShaderSystem::from_spirv(std::vector<std::uint32_t> spirv, const st
 ShaderModule ShaderSystem::compile_with(ShaderCompiler& compiler, const std::string& source,
                                         ShaderStage stage, const std::string& name,
                                         const std::filesystem::path& dir, const Defines& defines) {
-    const std::string pre = compiler.preprocess(source, stage, name, dir, defines);
+    std::vector<std::filesystem::path> includes;
+    const std::string pre = compiler.preprocess(source, stage, name, dir, defines, &includes);
     std::string key_text = compiler.version_tag();
     key_text += '\0';
     key_text += stage_name(stage);
@@ -310,6 +355,7 @@ ShaderModule ShaderSystem::compile_with(ShaderCompiler& compiler, const std::str
     }
     module.reflection = reflect_spirv(module.spirv);
     if (module.reflection.stage != stage) throw Error("Stage mismatch for " + name);
+    module.dependencies = std::move(includes);
     return module;
 }
 

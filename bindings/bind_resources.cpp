@@ -180,6 +180,10 @@ void bind_resources(nb::module_& m) {
         .def_prop_ro("srgb", [](const PyTexture& t) {
             return t.info().format == pvk::TextureFormat::Rgba8Srgb;
         })
+        .def_prop_ro("format", [](const PyTexture& t) { return t.info().format; })
+        .def_prop_ro("render_target", [](const PyTexture& t) { return t.info().render_target; })
+        .def_prop_ro("storage", [](const PyTexture& t) { return t.info().storage; },
+                     "Writable from compute shaders as pvk_images[index].")
         .def_prop_ro("valid", [](const PyTexture& t) {
             return t.rm && t.rm->alive() && t.rm->texture_info(t.handle) != nullptr;
         })

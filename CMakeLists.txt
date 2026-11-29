@@ -132,7 +132,7 @@ if(PYVKGAME_BUILD_PYTHON)
   find_package(nanobind CONFIG REQUIRED)
 
   nanobind_add_module(_core STABLE_ABI NB_STATIC
-    bindings/module.cpp bindings/bind_core.cpp bindings/bind_resources.cpp bindings/bind_renderer.cpp bindings/bind_2d.cpp bindings/bind_input.cpp)
+    bindings/module.cpp bindings/bind_core.cpp bindings/bind_resources.cpp bindings/bind_renderer.cpp bindings/bind_2d.cpp bindings/bind_input.cpp bindings/bind_effects.cpp)
   target_link_libraries(_core PRIVATE pyvkgame_core)
   install(TARGETS _core LIBRARY DESTINATION pyvkgame)
 

@@ -1,0 +1,37 @@
+#version 460
+// Conway's game of life on storage textures (one step per dispatch).
+// Red holds the cell state (0 or 1); green/blue hold a fading trail for display.
+#include "pyvkgame.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant) uniform Push {
+    uint src;    // storage texture read
+    uint dst;    // storage texture written
+    uint seed;   // non-zero: random fill instead of a step
+} pc;
+
+float hash(uvec2 p, uint seed) {
+    uint h = p.x * 374761393u + p.y * 668265263u + seed * 2246822519u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    return float(h & 0xFFFFu) / 65535.0;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(pvk_images[pc.dst]);
+    if (p.x >= size.x || p.y >= size.y) return;
+    if (pc.seed != 0u) {
+        float alive = hash(uvec2(p), pc.seed) > 0.72 ? 1.0 : 0.0;
+        imageStore(pvk_images[pc.dst], p, vec4(alive, alive, alive, 1.0));
+        return;
+    }
+    int neighbours = 0;
+    for (int dy = -1; dy <= 1; ++dy)
+        for (int dx = -1; dx <= 1; ++dx)
+            if (dx != 0 || dy != 0)
+                neighbours += int(imageLoad(pvk_images[pc.src], (p + ivec2(dx, dy) + size) % size).r > 0.5);
+    vec4 cell = imageLoad(pvk_images[pc.src], p);
+    float next = (neighbours == 3 || (cell.r > 0.5 && neighbours == 2)) ? 1.0 : 0.0;
+    float trail = max(next, cell.g * 0.92);
+    imageStore(pvk_images[pc.dst], p, vec4(next, trail, trail, 1.0));
+}

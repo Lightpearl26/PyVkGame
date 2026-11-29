@@ -30,6 +30,7 @@ glslang_stage_t to_glslang(ShaderStage stage) {
 struct IncludeContext {
     std::filesystem::path root_dir;
     std::vector<std::string> errors;
+    std::vector<std::filesystem::path> included;  ///< resolved files (built-ins excluded)
 };
 
 glsl_include_result_t* make_result(std::string name, std::string data) {
@@ -62,8 +63,9 @@ glsl_include_result_t* include_callback(void* ctx, const char* header, const cha
     if (!context->root_dir.empty()) candidates.push_back(context->root_dir / header);
     for (const auto& candidate : candidates) {
         if (auto text = read_text(candidate)) {
-            return make_result(std::filesystem::absolute(candidate).lexically_normal().string(),
-                               *text);
+            const auto resolved = std::filesystem::absolute(candidate).lexically_normal();
+            context->included.push_back(resolved);
+            return make_result(resolved.string(), *text);
         }
     }
     const auto& builtins = builtin_includes();
@@ -125,20 +127,23 @@ public:
     std::string version_tag() const override { return "glslang-15.2.0/vulkan1.3/spirv1.6"; }
 
     std::string preprocess(const std::string& source, ShaderStage stage, const std::string& label,
-                           const std::filesystem::path& dir, const Defines& defines) override {
-        IncludeContext ctx{dir, {}};
+                           const std::filesystem::path& dir, const Defines& defines,
+                           std::vector<std::filesystem::path>* dependencies) override {
+        IncludeContext ctx{dir, {}, {}};
         const std::string text = inject_header(source, defines);
         auto shader = create(text, stage, ctx);
         if (!glslang_shader_preprocess(shader.get(), &input_)) {
             throw Error(format_error("preprocessing", label, shader.get(), ctx));
         }
+        if (dependencies)
+            dependencies->insert(dependencies->end(), ctx.included.begin(), ctx.included.end());
         return glslang_shader_get_preprocessed_code(shader.get());
     }
 
     std::vector<std::uint32_t> compile(const std::string& source, ShaderStage stage,
                                        const std::string& label, const std::filesystem::path& dir,
                                        const Defines& defines) override {
-        IncludeContext ctx{dir, {}};
+        IncludeContext ctx{dir, {}, {}};
         const std::string text = inject_header(source, defines);
         auto shader = create(text, stage, ctx);
         if (!glslang_shader_preprocess(shader.get(), &input_)) {

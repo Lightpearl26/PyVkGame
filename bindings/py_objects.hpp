@@ -3,8 +3,10 @@
 #include <nanobind/nanobind.h>
 
 #include <memory>
+#include <string>
 
 #include "frame/renderer.hpp"
+#include "platform/window.hpp"
 
 #include "core/error.hpp"
 #include "resources/resources.hpp"
@@ -74,7 +76,30 @@ void bind_renderer_2d(nb::class_<pvk::Renderer>& cls);
 
 std::vector<std::uint8_t> pack_push_constants(const pvk::Pipeline& pipeline, nb::handle value);
 
+inline std::string encode_utf8(const std::u32string& s) {
+    std::string out;
+    for (char32_t c : s) {
+        if (c < 0x80) {
+            out += char(c);
+        } else if (c < 0x800) {
+            out += char(0xC0 | (c >> 6));
+            out += char(0x80 | (c & 0x3F));
+        } else if (c < 0x10000) {
+            out += char(0xE0 | (c >> 12));
+            out += char(0x80 | ((c >> 6) & 0x3F));
+            out += char(0x80 | (c & 0x3F));
+        } else {
+            out += char(0xF0 | (c >> 18));
+            out += char(0x80 | ((c >> 12) & 0x3F));
+            out += char(0x80 | ((c >> 6) & 0x3F));
+            out += char(0x80 | (c & 0x3F));
+        }
+    }
+    return out;
+}
+
 void bind_core(nb::module_& m);
+void bind_input(nb::module_& m, nb::class_<pvk::Window>& window);
 void bind_resources(nb::module_& m);
 void bind_renderer(nb::module_& m);
 void bind_2d(nb::module_& m);

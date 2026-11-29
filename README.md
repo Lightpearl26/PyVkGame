@@ -3,10 +3,11 @@
 A GPU-first graphics library for Python games. The core is native C++20 on
 Vulkan 1.3; the API is Python (nanobind bindings).
 
-> **Status: v2 rewrite in progress** (branch `v2`), milestone **M3** done:
-> a usable 2D renderer. It has a fixed logical resolution scaled to any window, batched
-> sprites, shapes, text, render targets, a camera and custom GLSL shaders. Input and the
-> app loop (M4) are next.
+> **Status: v2 rewrite in progress** (branch `v2`), milestone **M4** done:
+> a complete 2D game toolkit. It has a fixed logical resolution scaled to any window,
+> batched sprites, shapes, text, render targets, a camera and custom GLSL shaders, plus
+> keyboard, mouse, gamepad and text input, rebindable actions and a fixed-timestep app loop.
+> Next: frame graph and effects (M5).
 > The original pure-Python prototype (0.1) is on `main`.
 
 ## Goals
@@ -33,31 +34,110 @@ volk, GLFW, Vulkan Memory Allocator, glslang, SPIRV-Reflect, stb_image, FreeType
 
 ```python
 import pyvkgame as pv
-from pyvkgame import keys
 
-window = pv.Window("My Game", 1280, 720)
-renderer = pv.Renderer(window, logical_size=(1920, 1080))   # draw in 1080p, scaled to the window
-hero = renderer.load_texture("hero.png")
-font = renderer.load_font("fonts/MyFont.ttf", 32)
 
-with renderer:
-    while not window.should_close:
-        window.poll_events()
-        if window.is_key_down(keys.ESCAPE):
-            window.close()
-        if not renderer.begin_frame():                       # False while minimised
-            continue
-        renderer.draw_sprite(hero, 900, 500)                 # top-left at (900, 500)
-        renderer.draw_rect(160, 780, 1600, 240, (10, 15, 40, 220))
-        renderer.draw_text(font, "Bienvenue à Alkya !", 192, 812, max_width=1536)
-        renderer.end_frame()
+class Game(pv.App):
+    title = "My Game"
+    logical_size = (1920, 1080)          # draw in 1080p, scaled to any window
+
+    def setup(self):
+        self.hero = self.renderer.load_texture("hero.png")
+        self.font = self.renderer.load_font("fonts/MyFont.ttf", 32)
+        self.x, self.y = 900.0, 500.0
+
+    def update(self, dt):                # fixed 60 Hz
+        dx, dy = self.actions.vector("left", "right", "up", "down")   # keys, d-pad or stick
+        self.x += dx * 400 * dt
+        self.y += dy * 400 * dt
+        if self.actions.pressed("cancel"):
+            self.quit()
+
+    def render(self, alpha):
+        self.renderer.draw_sprite(self.hero, self.x, self.y)
+        self.renderer.draw_rect(160, 780, 1600, 240, (10, 15, 40, 220))
+        self.renderer.draw_text(self.font, "Bienvenue à Alkya !", 192, 812, max_width=1536)
+
+
+Game().run()
 ```
+
+The lower-level pieces (`Window`, `Renderer`, `begin_frame()` / `end_frame()`) can be used
+directly when you want your own loop.
 
 Demos (each accepts `--frames N` to quit automatically):
 
+- `python examples/square.py`: the prototype's square demo on `App`. Move with keyboard, gamepad (analog) or mouse; it also shows text input and the last device used.
 - `python examples/jrpg_bench.py`: a 1080p JRPG-like scene with about 6,000 tiles, 200 animated characters, a typing dialog box and a fade. The overlay shows FPS and timings. `--screenshot out.png` saves the last frame.
 - `python examples/shader_effect.py [image.png]`: a texture drawn through a custom GLSL effect
 - `python examples/clear_color.py`: window modes (F11 borderless, F10 exclusive fullscreen, V vsync)
+
+### Input and the game loop (M4)
+
+**State per frame.** `window.poll_events()` starts an input frame. After it:
+
+```python
+kb, mouse = window.keyboard, window.mouse
+kb.down(keys.A), kb.pressed(keys.A), kb.released(keys.A), kb.repeated(keys.A)  # repeat = OS auto-repeat
+kb.text                                    # characters typed this frame ("é", dead keys, IME)
+mouse.position, mouse.delta, mouse.scroll, mouse.pressed(pv.MouseButton.LEFT)
+pad = window.gamepad(0)                    # or window.gamepads (connected only)
+pad.pressed(pv.GamepadButton.A), pad.left_stick, pad.axis(pv.GamepadAxis.RIGHT_TRIGGER)
+for event in window.events: ...            # KEY_DOWN, TEXT, MOUSE_MOVE, GAMEPAD_CONNECTED, DROP, ...
+```
+
+- A key pressed and released within one frame still reports `pressed` and `released`.
+- Losing focus releases every held key, so nothing stays stuck after Alt+Tab.
+- Gamepads use GLFW's standard mapping (SDL's controller database). Add mappings with
+  `pv.update_gamepad_mappings(text)`.
+- Sticks get a radial dead zone (`window.gamepad_deadzone`, 0.15 by default). Triggers
+  read 0..1.
+- `window.cursor_mode` (NORMAL / HIDDEN / DISABLED for mouse-look) and
+  `window.clipboard` are also available. `pv.key_name(key)` gives the layout-aware label of
+  a key.
+
+**Actions.** `ActionMap` names your inputs, so game code never tests raw keys:
+
+```python
+actions = pv.ActionMap(window)
+actions.bind("confirm", keys.ENTER, keys.SPACE, pv.GamepadButton.A)
+actions.bind("left", keys.LEFT, pv.GamepadButton.DPAD_LEFT, pv.Stick(pv.GamepadAxis.LEFT_X, -1))
+actions.update(dt)                         # once per frame (App does it)
+actions.pressed("confirm"), actions.held("left"), actions.released("confirm")
+actions.repeated("down")                   # menus: on press, then every 0.08 s after 0.35 s
+actions.value("left")                      # analog 0..1 from sticks
+actions.vector("left", "right", "up", "down")
+actions.last_device                        # "keyboard" / "gamepad" / "mouse": show the right prompts
+save(actions.to_dict()); actions.load_dict(load())   # key rebinding menu
+```
+
+`pv.default_actions(window)` (used by `App`) binds `up`, `down`, `left`, `right` to
+arrows, WASD, the d-pad and the left stick. It also binds `confirm` (Enter, Space, Z, A),
+`cancel` (Esc, Backspace, X, B) and `menu` (Tab, C, Y, Start).
+
+**App.** `pv.App` runs a fixed-timestep loop. `update(dt)` runs at `fixed_dt` (1/60 s by
+default). `render(alpha)` runs once per displayed frame, with `alpha` in 0..1 for
+interpolation. Configure it with class attributes or keyword arguments:
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `title`, `size`, `mode`, `resizable` | "PyVkGame", (1280, 720), WINDOWED, True | window |
+| `logical_size`, `scale_mode`, `scale_filter`, `clear_color` | None, FIT, LINEAR, dark blue | canvas |
+| `vsync`, `validation` | True, None | renderer |
+| `fixed_dt` | 1/60 | update rate (`None`: one update per frame with the real dt) |
+| `max_steps`, `max_frame_time` | 5, 0.25 | after a hitch, drop time instead of spiralling |
+
+The hooks are `setup()`, `update(dt)`, `render(alpha)`, `on_event(event)`, `on_close()`
+(return False to stay open) and `shutdown()`. Each press or release is seen by **exactly
+one** `update`: a tap in a frame that ran no update is kept for the next one, and it is
+not repeated when a frame runs several. Also available: `self.window`, `self.renderer`,
+`self.actions`, `self.time`, `self.frame`, `self.fps`, `self.mouse_position` (in logical
+coordinates) and `self.quit()`.
+
+**Testing and automation.** `window.inject_key/inject_text/inject_mouse_button/
+inject_mouse_move/inject_scroll/inject_focus` queue synthetic events for the next
+`poll_events()`. `window.set_virtual_gamepad(index, buttons, axes)` drives a gamepad slot
+from code. `App.run(frames=N, clock=fake_clock)` makes the loop deterministic, which is
+how the test suite checks it.
 
 ### 2D rendering (M3)
 
@@ -218,6 +298,15 @@ default), interleaved with sprites in submission order.
 | Enums and constants | `BlendMode` (NONE, ALPHA, PREMULTIPLIED, ADDITIVE, MULTIPLY), `ScaleMode`, `TextAlign`, `Topology`, `ShaderStage`, `Filter`, `Wrap`, `sampler_index(filter, wrap)`, `WHITE_TEXTURE`, `MISSING_TEXTURE` |
 
 Type stubs (`_core.pyi`) are generated at build time, so editors and mypy see the whole API.
+| `Window` (M4) | `keyboard`, `mouse`, `gamepad(i)`, `gamepads`, `events`, `gamepad_deadzone`, `focused`, `cursor_mode`, `clipboard`, `cancel_close()`, `inject_key/text/mouse_button/mouse_move/scroll/focus`, `set_virtual_gamepad`, `clear_virtual_gamepad` |
+| `Keyboard` | `down`, `pressed`, `released`, `repeated`, `mods`, `text`, `down_keys` |
+| `MouseState` | `down`, `pressed`, `released`, `position`, `x`, `y`, `delta`, `scroll`, `inside` |
+| `Gamepad` | `index`, `connected`, `name`, `guid`, `virtual`, `down`, `pressed`, `released`, `axis`, `left_stick`, `right_stick` |
+| `Event`, `EventType` | `type`, `key`, `scancode`, `mods`, `button`, `gamepad`, `x`, `y`, `dx`, `dy`, `text`, `focused`, `paths` |
+| `ActionMap` | `bind`, `unbind`, `bindings`, `actions`, `update`, `end_step`, `pressed`, `held`, `released`, `repeated`, `hold_time`, `value`, `axis`, `vector`, `last_device`, `to_dict`, `load_dict`, `from_dict` |
+| `Key`, `Mouse`, `Pad`, `Stick`, `default_actions` | binding types (ints, `MouseButton` and `GamepadButton` convert automatically) |
+| `App` | see the table above |
+| Input enums and constants | `MouseButton`, `GamepadButton`, `GamepadAxis`, `CursorMode`, `MOD_SHIFT`/`CONTROL`/`ALT`/`SUPER`/`CAPS_LOCK`/`NUM_LOCK`, `key_name`, `update_gamepad_mappings` |
 | `keys` | GLFW key codes: `ESCAPE`, `ENTER`, `SPACE`, arrows, `A`–`Z`, `NUM_0`–`NUM_9`, `F1`–`F25`, modifiers |
 | `probe_vulkan()`, `DeviceInfo` | environment report (also `python -m pyvkgame.info`) |
 
@@ -271,6 +360,7 @@ shaders/    built-in GLSL shaders (compiled to SPIR-V at build time)
 tests/      cpp/ (Catch2) and python/ (pytest)
 cmake/      dependency pins
 examples/   runnable demos
+python/     pyvkgame package: native bindings + actions.py, app.py, atlas.py, sprites.py, keys.py
 tools/      helper scripts (test_gui.sh)
 ```
 
@@ -280,7 +370,8 @@ Native core modules:
 |--------|------|
 | `core/vulkan_probe` | Loader and device capability report |
 | `core/context` | Instance, validation messenger, GPU selection, logical device and queue |
-| `platform/window` | GLFW window, fullscreen modes, raw key state |
+| `platform/window` | GLFW window, fullscreen modes, input callbacks, event list, injection, cursor, clipboard |
+| `platform/input` | Keyboard/mouse state with per-frame edges, gamepads (standard mapping, radial dead zone, virtual pads) |
 | `frame/swapchain` | Format, present mode and extent selection; swapchain and image views |
 | `memory/gpu` | VMA allocator, buffers/images, GPU timeline semaphore, deferred deletion |
 | `resources/resources` | Textures, buffers, samplers, bindless descriptor set, uploads, pipelines, pipeline cache |
@@ -303,11 +394,14 @@ compiled to SPIR-V at build time and embedded, along with `shaders/include/pyvkg
 | M1 ✅ | Window, device, swapchain, frames in flight, resize, fullscreen |
 | M2 ✅ | Memory (VMA), textures, bindless heap, shader compiler plugins, pipelines |
 | M3 ✅ | 2D renderer: sprite batch, atlas, text, render targets, logical resolution |
-| M4 | Input (gamepad, text, action map), app loop |
+| M4 ✅ | Input (gamepad, text, action map), app loop |
 | M5 | Frame graph and custom effects with hot reload, Slang and HLSL plugins |
 | M6 | DLSS (Streamline) and ray tracing |
 
 ## Known issues
+
+- GitHub Actions doesn't run at the moment (the account is locked for billing), so CI results are unavailable. Everything is tested locally.
+- Gamepads have only been tested through virtual pads so far; real controllers still need a check on hardware.
 
 - Only one `Renderer` per process for now.
 - Sprites are drawn in submission order: sort them yourself (e.g. by y) when depth matters.

@@ -7,6 +7,8 @@
 
 #include <vulkan/vulkan_core.h>
 
+#include "platform/input.hpp"
+
 struct GLFWwindow;
 struct GLFWmonitor;
 
@@ -16,6 +18,12 @@ enum class WindowMode : std::uint8_t {
     Windowed,    ///< Decorated window of the configured size.
     Borderless,  ///< Fullscreen at the desktop resolution, no video mode change.
     Fullscreen,  ///< Exclusive fullscreen (video mode change to width × height when possible).
+};
+
+enum class CursorMode : std::uint8_t {
+    Normal,    ///< visible, free
+    Hidden,    ///< invisible over the window
+    Disabled,  ///< hidden and captured: unlimited relative motion (mouse-look)
 };
 
 struct WindowConfig {
@@ -37,7 +45,27 @@ public:
 
     [[nodiscard]] bool should_close() const;
     void request_close(bool value = true);
+    /// Start a new input frame: clear per-frame edges and events, process OS events and
+    /// injected events, then read gamepads.
     void poll_events();
+
+    // ---- input ----------------------------------------------------------------
+    [[nodiscard]] const Keyboard& keyboard() const noexcept { return keyboard_; }
+    [[nodiscard]] const Mouse& mouse() const noexcept { return mouse_; }
+    [[nodiscard]] Gamepads& gamepads() noexcept { return gamepads_; }
+    [[nodiscard]] const std::vector<Event>& events() const noexcept { return events_; }
+    [[nodiscard]] bool focused() const;
+    [[nodiscard]] CursorMode cursor_mode() const noexcept { return cursor_mode_; }
+    void set_cursor_mode(CursorMode mode);
+    [[nodiscard]] std::string clipboard() const;
+    void set_clipboard(const std::string& text);
+    /// Queue a synthetic event, applied at the next poll_events() as if the OS sent it.
+    /// Supported: KeyDown/KeyUp/KeyRepeat, Text, MouseDown/MouseUp/MouseMove, Scroll, Focus.
+    void inject(const Event& event);
+    /// Layout-aware name of a key ("a", "é", ...), or empty when it has none.
+    static std::string key_name(int key, int scancode = 0);
+    /// Add SDL_GameControllerDB-format mappings. Returns false on a parse error.
+    static bool update_gamepad_mappings(const std::string& mappings);
 
     [[nodiscard]] std::pair<int, int> size() const;              ///< Screen coordinates.
     [[nodiscard]] std::pair<int, int> framebuffer_size() const;  ///< Pixels.
@@ -69,6 +97,7 @@ public:
 
 private:
     static void on_framebuffer_size(GLFWwindow* window, int width, int height);
+    void dispatch(const Event& event);
     GLFWmonitor* current_monitor() const;
 
     GLFWwindow* window_ = nullptr;
@@ -79,6 +108,12 @@ private:
     // Windowed placement, restored when leaving fullscreen.
     int windowed_x_ = 0, windowed_y_ = 0, windowed_w_ = 0, windowed_h_ = 0;
     bool resized_ = false;
+    Keyboard keyboard_;
+    Mouse mouse_;
+    Gamepads gamepads_;
+    std::vector<Event> events_;
+    std::vector<Event> injected_;
+    CursorMode cursor_mode_ = CursorMode::Normal;
 };
 
 }  // namespace pvk

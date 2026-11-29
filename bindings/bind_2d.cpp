@@ -32,17 +32,6 @@ std::string to_path(nb::handle obj) {
     return nb::cast<std::string>(nb::module_::import_("os").attr("fspath")(obj));
 }
 
-std::string encode_utf8(const std::u32string& s) {
-    std::string out;
-    for (char32_t c : s) {
-        if (c < 0x80) out += char(c);
-        else if (c < 0x800) { out += char(0xC0 | (c >> 6)); out += char(0x80 | (c & 0x3F)); }
-        else if (c < 0x10000) { out += char(0xE0 | (c >> 12)); out += char(0x80 | ((c >> 6) & 0x3F)); out += char(0x80 | (c & 0x3F)); }
-        else { out += char(0xF0 | (c >> 18)); out += char(0x80 | ((c >> 12) & 0x3F)); out += char(0x80 | ((c >> 6) & 0x3F)); out += char(0x80 | (c & 0x3F)); }
-    }
-    return out;
-}
-
 /// Colours: (r, g, b[, a]) in 0..1, or 0..255 when they are ints and one exceeds 1, or "#rrggbb[aa]".
 pvk::Color parse_color(nb::handle value) {
     if (PyUnicode_Check(value.ptr())) {

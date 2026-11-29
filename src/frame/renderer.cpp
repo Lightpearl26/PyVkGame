@@ -304,6 +304,7 @@ Viewport Renderer::viewport() const noexcept {
 }
 
 std::pair<float, float> Renderer::window_to_logical(float x, float y) const {
+    if (!context_) throw Error("Renderer is closed");
     const auto [ww, wh] = window_.size();
     const auto [fw, fh] = window_.framebuffer_size();
     const float sx = ww > 0 ? float(fw) / float(ww) : 1.0f;  // HiDPI: screen units → pixels

@@ -56,8 +56,8 @@ void bind_window(nb::module_& m) {
                "Fullscreen at the desktop resolution (no video mode change).")
         .value("FULLSCREEN", pvk::WindowMode::Fullscreen, "Exclusive fullscreen.");
 
-    nb::class_<pvk::Window>(m, "Window", "A desktop window that a Renderer can draw into.")
-        .def(
+    auto window = nb::class_<pvk::Window>(m, "Window", "A desktop window that a Renderer can draw into.");
+    window.def(
             "__init__",
             [](pvk::Window* self, std::string title, int width, int height, pvk::WindowMode mode,
                bool resizable, bool visible) {
@@ -76,8 +76,12 @@ void bind_window(nb::module_& m) {
                      "True once the user asked to close the window (or close() was called).")
         .def("close", [](pvk::Window& w) { w.request_close(true); },
              "Ask the window to close: should_close becomes True.")
+        .def("cancel_close", [](pvk::Window& w) { w.request_close(false); },
+             "Clear a close request (e.g. to show a 'quit?' dialog instead).")
         .def("poll_events", &pvk::Window::poll_events,
-             nb::call_guard<nb::gil_scoped_release>(), "Process pending OS events.")
+             nb::call_guard<nb::gil_scoped_release>(),
+             "Start a new input frame: process OS events (keyboard, mouse, window) and read "
+             "gamepads. Call once per frame.")
         .def_prop_ro("size", &pvk::Window::size, "Window size in screen coordinates.")
         .def_prop_ro("framebuffer_size", &pvk::Window::framebuffer_size,
                      "Drawable size in pixels.")
@@ -88,7 +92,8 @@ void bind_window(nb::module_& m) {
         .def("show", &pvk::Window::show)
         .def("hide", &pvk::Window::hide)
         .def("is_key_down", &pvk::Window::is_key_down, "key"_a,
-             "Raw key state, using the codes in pyvkgame.keys.");
+             "Raw key state, using the codes in pyvkgame.keys (same as keyboard.down).");
+    bind_input(m, window);
 }
 
 }  // namespace

@@ -72,6 +72,71 @@ Window::Window(const WindowConfig& config) : title_(config.title) {
     }
     glfwSetWindowUserPointer(window_, this);
     glfwSetFramebufferSizeCallback(window_, &Window::on_framebuffer_size);
+    glfwSetKeyCallback(window_, [](GLFWwindow* w, int key, int scancode, int action, int mods) {
+        Event e;
+        e.type = action == GLFW_PRESS     ? EventType::KeyDown
+                 : action == GLFW_RELEASE ? EventType::KeyUp
+                                          : EventType::KeyRepeat;
+        e.key = key;
+        e.scancode = scancode;
+        e.mods = mods;
+        static_cast<Window*>(glfwGetWindowUserPointer(w))->dispatch(e);
+    });
+    glfwSetCharCallback(window_, [](GLFWwindow* w, unsigned int codepoint) {
+        Event e;
+        e.type = EventType::Text;
+        e.text = std::u32string(1, static_cast<char32_t>(codepoint));
+        static_cast<Window*>(glfwGetWindowUserPointer(w))->dispatch(e);
+    });
+    glfwSetMouseButtonCallback(window_, [](GLFWwindow* w, int button, int action, int mods) {
+        Window* win = static_cast<Window*>(glfwGetWindowUserPointer(w));
+        Event e;
+        e.type = action == GLFW_PRESS ? EventType::MouseDown : EventType::MouseUp;
+        e.button = button;
+        e.mods = mods;
+        e.x = win->mouse_.x();
+        e.y = win->mouse_.y();
+        win->dispatch(e);
+    });
+    glfwSetCursorPosCallback(window_, [](GLFWwindow* w, double x, double y) {
+        Event e;
+        e.type = EventType::MouseMove;
+        e.x = x;
+        e.y = y;
+        static_cast<Window*>(glfwGetWindowUserPointer(w))->dispatch(e);
+    });
+    glfwSetCursorEnterCallback(window_, [](GLFWwindow* w, int entered) {
+        static_cast<Window*>(glfwGetWindowUserPointer(w))->mouse_.on_enter(entered == GLFW_TRUE);
+    });
+    glfwSetScrollCallback(window_, [](GLFWwindow* w, double dx, double dy) {
+        Event e;
+        e.type = EventType::Scroll;
+        e.dx = dx;
+        e.dy = dy;
+        static_cast<Window*>(glfwGetWindowUserPointer(w))->dispatch(e);
+    });
+    glfwSetWindowFocusCallback(window_, [](GLFWwindow* w, int focused) {
+        Event e;
+        e.type = EventType::Focus;
+        e.focused = focused == GLFW_TRUE;
+        static_cast<Window*>(glfwGetWindowUserPointer(w))->dispatch(e);
+    });
+    glfwSetWindowCloseCallback(window_, [](GLFWwindow* w) {
+        Event e;
+        e.type = EventType::Close;
+        static_cast<Window*>(glfwGetWindowUserPointer(w))->dispatch(e);
+    });
+    glfwSetDropCallback(window_, [](GLFWwindow* w, int count, const char** paths) {
+        Event e;
+        e.type = EventType::Drop;
+        for (int i = 0; i < count; ++i) e.paths.emplace_back(paths[i]);
+        static_cast<Window*>(glfwGetWindowUserPointer(w))->dispatch(e);
+    });
+    if (glfwRawMouseMotionSupported() == GLFW_TRUE)
+        glfwSetInputMode(window_, GLFW_RAW_MOUSE_MOTION, GLFW_TRUE);  // used when the cursor is disabled
+    double mx = 0, my = 0;
+    glfwGetCursorPos(window_, &mx, &my);
+    mouse_.on_move(mx, my);
 
     windowed_w_ = config.width;
     windowed_h_ = config.height;
@@ -94,7 +159,76 @@ void Window::request_close(bool value) {
     glfwSetWindowShouldClose(window_, value ? GLFW_TRUE : GLFW_FALSE);
 }
 
-void Window::poll_events() { glfwPollEvents(); }
+void Window::poll_events() {
+    keyboard_.begin_frame();
+    mouse_.begin_frame();
+    events_.clear();
+    std::vector<Event> injected = std::move(injected_);
+    injected_.clear();
+    for (const Event& e : injected) dispatch(e);
+    glfwPollEvents();
+    gamepads_.poll(events_);
+}
+
+void Window::dispatch(const Event& e) {
+    switch (e.type) {
+        case EventType::KeyDown: keyboard_.on_key(e.key, GLFW_PRESS, e.mods); break;
+        case EventType::KeyUp: keyboard_.on_key(e.key, GLFW_RELEASE, e.mods); break;
+        case EventType::KeyRepeat: keyboard_.on_key(e.key, GLFW_REPEAT, e.mods); break;
+        case EventType::Text:
+            for (char32_t c : e.text) keyboard_.on_char(c);
+            break;
+        case EventType::MouseDown: mouse_.on_button(e.button, true); break;
+        case EventType::MouseUp: mouse_.on_button(e.button, false); break;
+        case EventType::MouseMove: mouse_.on_move(e.x, e.y); break;
+        case EventType::Scroll: mouse_.on_scroll(e.dx, e.dy); break;
+        case EventType::Focus:
+            if (!e.focused) {  // avoid keys stuck "down" after alt-tab
+                keyboard_.release_all();
+                mouse_.release_all();
+            }
+            break;
+        default: break;
+    }
+    events_.push_back(e);
+}
+
+void Window::inject(const Event& event) {
+    switch (event.type) {
+        case EventType::KeyDown: case EventType::KeyUp: case EventType::KeyRepeat:
+        case EventType::Text: case EventType::MouseDown: case EventType::MouseUp:
+        case EventType::MouseMove: case EventType::Scroll: case EventType::Focus:
+            injected_.push_back(event);
+            break;
+        default: throw Error(std::string("Cannot inject '") + event_type_name(event.type) + "' events");
+    }
+}
+
+bool Window::focused() const { return glfwGetWindowAttrib(window_, GLFW_FOCUSED) == GLFW_TRUE; }
+
+void Window::set_cursor_mode(CursorMode mode) {
+    const int value = mode == CursorMode::Normal   ? GLFW_CURSOR_NORMAL
+                      : mode == CursorMode::Hidden ? GLFW_CURSOR_HIDDEN
+                                                   : GLFW_CURSOR_DISABLED;
+    glfwSetInputMode(window_, GLFW_CURSOR, value);
+    cursor_mode_ = mode;
+}
+
+std::string Window::clipboard() const {
+    const char* text = glfwGetClipboardString(window_);
+    return text ? text : "";
+}
+
+void Window::set_clipboard(const std::string& text) { glfwSetClipboardString(window_, text.c_str()); }
+
+std::string Window::key_name(int key, int scancode) {
+    const char* name = glfwGetKeyName(key, scancode);
+    return name ? name : "";
+}
+
+bool Window::update_gamepad_mappings(const std::string& mappings) {
+    return glfwUpdateGamepadMappings(mappings.c_str()) == GLFW_TRUE;
+}
 
 std::pair<int, int> Window::size() const {
     int w = 0, h = 0;
@@ -191,8 +325,15 @@ std::vector<const char*> Window::required_instance_extensions() {
     return {names, names + count};
 }
 
-void Window::on_framebuffer_size(GLFWwindow* window, int, int) {
-    if (auto* self = static_cast<Window*>(glfwGetWindowUserPointer(window))) self->resized_ = true;
+void Window::on_framebuffer_size(GLFWwindow* window, int width, int height) {
+    if (auto* self = static_cast<Window*>(glfwGetWindowUserPointer(window))) {
+        self->resized_ = true;
+        Event e;
+        e.type = EventType::Resize;
+        e.x = width;
+        e.y = height;
+        self->dispatch(e);
+    }
 }
 
 }  // namespace pvk

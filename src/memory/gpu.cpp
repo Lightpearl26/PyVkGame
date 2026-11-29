@@ -6,6 +6,8 @@
 #define VMA_DYNAMIC_VULKAN_FUNCTIONS 1
 #include <vk_mem_alloc.h>
 
+#include <algorithm>
+
 #include "core/context.hpp"
 #include "core/error.hpp"
 
@@ -73,6 +75,13 @@ GpuBuffer Gpu::create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, Memory
                 VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
             alloc.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
             break;
+        case MemoryUsage::Dynamic:
+            // Sequential writes + preferred DEVICE_LOCAL: VMA picks host-visible VRAM
+            // (resizable BAR) when the GPU exposes it, write-combined system RAM otherwise.
+            alloc.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                          VMA_ALLOCATION_CREATE_MAPPED_BIT;
+            alloc.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+            break;
     }
 
     GpuBuffer buffer;
@@ -81,6 +90,10 @@ GpuBuffer Gpu::create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, Memory
           "vmaCreateBuffer");
     buffer.mapped = result.pMappedData;
     buffer.size = size;
+    buffer.memory = memory;
+    VkMemoryPropertyFlags props = 0;
+    vmaGetAllocationMemoryProperties(allocator_, buffer.allocation, &props);
+    buffer.device_local = (props & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
     if (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) {
         VkBufferDeviceAddressInfo address{};
         address.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
@@ -123,6 +136,17 @@ std::uint64_t Gpu::completed() const {
     std::uint64_t value = 0;
     check(vkGetSemaphoreCounterValue(device(), timeline_, &value), "vkGetSemaphoreCounterValue");
     return value;
+}
+
+void Gpu::wait(std::uint64_t value) const {
+    value = std::min(value, submitted_);
+    if (value == 0) return;
+    VkSemaphoreWaitInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+    info.semaphoreCount = 1;
+    info.pSemaphores = &timeline_;
+    info.pValues = &value;
+    check(vkWaitSemaphores(device(), &info, UINT64_MAX), "vkWaitSemaphores");
 }
 
 void Gpu::collect() { deletions_.collect(completed()); }

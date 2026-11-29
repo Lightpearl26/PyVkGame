@@ -14,6 +14,11 @@ namespace pvk {
 namespace {
 
 constexpr std::uint32_t kMaxTexturesCap = 16384;
+/// Largest SHARED (host-cached) buffer. The NVIDIA Windows driver (610.88) hands back
+/// mappings with unmapped 64 MiB holes for host-cached allocations of ~4 GiB and more once
+/// large images have been freed (an access violation on the first touch, no Vulkan error,
+/// no validation message). DYNAMIC and GPU buffers of that size are fine.
+constexpr VkDeviceSize kMaxSharedBuffer = (VkDeviceSize{4} << 30) - (VkDeviceSize{64} << 20);
 
 void barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to,
              VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
@@ -34,6 +39,22 @@ void barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayo
     dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
     dep.imageMemoryBarrierCount = 1;
     dep.pImageMemoryBarriers = &b;
+    vkCmdPipelineBarrier2(cmd, &dep);
+}
+
+void memory_barrier(VkCommandBuffer cmd, VkPipelineStageFlags2 src_stage,
+                    VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stage,
+                    VkAccessFlags2 dst_access) {
+    VkMemoryBarrier2 b{};
+    b.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+    b.srcStageMask = src_stage;
+    b.srcAccessMask = src_access;
+    b.dstStageMask = dst_stage;
+    b.dstAccessMask = dst_access;
+    VkDependencyInfo dep{};
+    dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    dep.memoryBarrierCount = 1;
+    dep.pMemoryBarriers = &b;
     vkCmdPipelineBarrier2(cmd, &dep);
 }
 
@@ -84,6 +105,9 @@ void ResourceManager::shutdown() noexcept {
     VkDevice device = gpu_->device();
     for (Upload& u : uploads_) gpu_->destroy_buffer(u.staging);
     uploads_.clear();
+    for (BufferUpload& u : buffer_uploads_) gpu_->destroy_buffer(u.staging);
+    buffer_uploads_.clear();
+    retired_textures_ = 0;
     textures_.for_each([&](Handle, Texture& t) { destroy_texture_now(t); });
     textures_.clear();
     buffers_.for_each([&](Handle, GpuBuffer& b) { gpu_->destroy_buffer(b); });
@@ -364,6 +388,7 @@ Handle ResourceManager::create_storage_texture(std::uint32_t width, std::uint32_
         throw Error("This GPU does not support storage images without a format qualifier");
     if (format == TextureFormat::Rgba8Srgb)
         throw Error("Storage textures can't be sRGB: use RGBA8 (unorm) or a float format");
+    reserve_texture_slot();
     if (textures_.next_index() >= max_storage_)
         throw Error("Too many storage textures (index limit " + std::to_string(max_storage_) + ")");
     return create_texture_impl(width, height, format, nullptr, 0, false, true);
@@ -375,8 +400,7 @@ Handle ResourceManager::create_texture_impl(std::uint32_t width, std::uint32_t h
                                             bool storage) {
     Gpu& gpu = this->gpu();
     if (width == 0 || height == 0) throw Error("Texture size must be at least 1×1");
-    if (textures_.next_index() >= max_textures_)
-        throw Error("Too many textures (limit " + std::to_string(max_textures_) + ")");
+    reserve_texture_slot();
 
     Texture tex;
     tex.info = {width, height, format, 0, render_target, storage};
@@ -477,10 +501,31 @@ void ResourceManager::destroy_texture(Handle texture) {
     if (!tex) return;
     const std::uint32_t index = texture.index;
     auto owned = std::make_shared<Texture>(std::move(*tex));
+    ++retired_textures_;
     gpu_->defer([this, owned, index] {
         destroy_texture_now(*owned);
         textures_.release(index);
+        if (retired_textures_ > 0) --retired_textures_;
     });
+}
+
+void ResourceManager::reserve_texture_slot() {
+    if (textures_.next_index() < max_textures_) return;
+    Gpu& g = gpu();
+    // Released textures keep their slot until the GPU is done with them: free the ones
+    // whose frames have finished, then wait for the frames already submitted.
+    g.collect();
+    if (textures_.next_index() < max_textures_) return;
+    if (retired_textures_ > 0 && g.completed() < g.submitted()) {
+        g.wait(g.submitted());
+        g.collect();
+        if (textures_.next_index() < max_textures_) return;
+    }
+    std::string message = "Too many textures (limit " + std::to_string(max_textures_) + ")";
+    if (retired_textures_ > 0)
+        message += ": " + std::to_string(retired_textures_) +
+                   " released textures are still used by the frame being drawn";
+    throw Error(message);
 }
 
 void ResourceManager::destroy_texture_now(Texture& texture) noexcept {
@@ -495,12 +540,151 @@ const TextureInfo* ResourceManager::texture_info(Handle texture) const noexcept 
 }
 
 Handle ResourceManager::create_buffer(VkDeviceSize size, MemoryUsage memory) {
+    if (memory == MemoryUsage::Upload || memory == MemoryUsage::Readback)
+        throw Error("Buffers are Shared, Dynamic or GpuOnly");
+    if (memory == MemoryUsage::Shared && size > kMaxSharedBuffer)
+        throw Error("SHARED buffers are limited to 4 GiB - 64 MiB (asked for " +
+                    std::to_string(size >> 20) +
+                    " MiB): use BufferMemory.DYNAMIC or GPU for larger buffers");
     GpuBuffer b = gpu().create_buffer(
         size,
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
             VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         memory);
-    return buffers_.insert(b);
+    const Handle h = buffers_.insert(b);
+    if (b.mapped == nullptr) buffer_uploads_.push_back({h, GpuBuffer{}, 0, VK_WHOLE_SIZE});
+    return h;
+}
+
+void ResourceManager::write_buffer(Handle buffer, const void* data, VkDeviceSize size,
+                                   VkDeviceSize offset) {
+    Gpu& g = gpu();
+    const GpuBuffer* b = buffers_.get(buffer);
+    if (b == nullptr) throw Error("Buffer was released");
+    if (offset > b->size || size > b->size - offset) throw Error("write() past the end of the buffer");
+    if (size == 0) return;
+    if (b->mapped != nullptr) {
+        std::memcpy(static_cast<std::uint8_t*>(b->mapped) + offset, data, size);
+        g.flush_buffer(*b, offset, size);
+        return;
+    }
+    GpuBuffer staging = g.create_buffer(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, MemoryUsage::Upload);
+    std::memcpy(staging.mapped, data, size);
+    g.flush_buffer(staging);
+    buffer_uploads_.push_back({buffer, staging, offset, size});
+}
+
+void ResourceManager::record_buffer_uploads(VkCommandBuffer cmd, std::uint64_t submit_value,
+                                            std::vector<GpuBuffer>* staging_out) {
+    if (buffer_uploads_.empty()) return;
+    Gpu& g = gpu();
+    // Earlier frames may still read or write these buffers: order the copies after them.
+    memory_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    std::vector<VkBuffer> touched;  // buffers written since the last transfer barrier
+    for (BufferUpload& u : buffer_uploads_) {
+        const GpuBuffer* b = buffers_.get(u.buffer);
+        if (b == nullptr) {  // released before the copy: the GPU never saw the staging buffer
+            g.destroy_buffer(u.staging);
+            continue;
+        }
+        // Two writes to the same buffer may overlap: keep them in order.
+        if (std::find(touched.begin(), touched.end(), b->buffer) != touched.end()) {
+            memory_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            touched.clear();
+        }
+        touched.push_back(b->buffer);
+        if (u.staging.buffer != VK_NULL_HANDLE) {
+            const VkBufferCopy region{0, u.offset, u.size};
+            vkCmdCopyBuffer(cmd, u.staging.buffer, b->buffer, 1, &region);
+            if (staging_out != nullptr) {
+                staging_out->push_back(u.staging);
+            } else {
+                g.defer_at(submit_value, [&g, staging = u.staging]() mutable {
+                    g.destroy_buffer(staging);
+                });
+            }
+        } else {
+            vkCmdFillBuffer(cmd, b->buffer, u.offset, u.size, 0);
+        }
+    }
+    memory_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                   VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+    buffer_uploads_.clear();
+}
+
+void ResourceManager::read_buffer(Handle buffer, void* out, VkDeviceSize size,
+                                  VkDeviceSize offset) {
+    Gpu& g = gpu();
+    const GpuBuffer* b = buffers_.get(buffer);
+    if (b == nullptr) throw Error("Buffer was released");
+    if (offset > b->size || size > b->size - offset) throw Error("read() past the end of the buffer");
+    if (size == 0) return;
+    if (b->mapped != nullptr) {
+        g.invalidate_buffer(*b, offset, size);
+        std::memcpy(out, static_cast<const std::uint8_t*>(b->mapped) + offset, size);
+        return;
+    }
+    // Device-local: wait for the GPU, then copy through a readback buffer in a one-off
+    // submission (pending writes to buffers are applied first, so a read sees them).
+    const Context& ctx = g.context();
+    VkDevice device = g.device();
+    ctx.wait_idle();
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    GpuBuffer readback;
+    std::vector<GpuBuffer> staging;
+    auto cleanup = [&]() noexcept {
+        for (GpuBuffer& s : staging) g.destroy_buffer(s);
+        g.destroy_buffer(readback);
+        if (fence) vkDestroyFence(device, fence, nullptr);
+        if (pool) vkDestroyCommandPool(device, pool, nullptr);
+    };
+    try {
+        VkCommandPoolCreateInfo pi{};
+        pi.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        pi.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+        pi.queueFamilyIndex = ctx.queue_family();
+        check(vkCreateCommandPool(device, &pi, nullptr, &pool), "vkCreateCommandPool");
+        VkCommandBufferAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        ai.commandPool = pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        check(vkAllocateCommandBuffers(device, &ai, &cmd), "vkAllocateCommandBuffers");
+        VkFenceCreateInfo fi{};
+        fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        check(vkCreateFence(device, &fi, nullptr, &fence), "vkCreateFence");
+        readback = g.create_buffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryUsage::Readback);
+
+        VkCommandBufferBeginInfo begin{};
+        begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        check(vkBeginCommandBuffer(cmd, &begin), "vkBeginCommandBuffer");
+        record_buffer_uploads(cmd, 0, &staging);
+        const GpuBuffer* src = buffers_.get(buffer);  // still alive: nothing was released
+        const VkBufferCopy region{offset, 0, size};
+        vkCmdCopyBuffer(cmd, src->buffer, readback.buffer, 1, &region);
+        memory_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+        check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
+
+        VkSubmitInfo submit{};
+        submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &cmd;
+        check(vkQueueSubmit(ctx.queue(), 1, &submit, fence), "vkQueueSubmit");
+        check(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+        g.invalidate_buffer(readback, 0, size);
+        std::memcpy(out, readback.mapped, size);
+    } catch (...) {
+        cleanup();
+        throw;
+    }
+    cleanup();
 }
 
 void ResourceManager::destroy_buffer(Handle buffer) {
@@ -560,6 +744,7 @@ void ResourceManager::record_uploads(VkCommandBuffer cmd, std::uint64_t submit_v
         tex->layout = final_layout;
     }
     uploads_.clear();
+    record_buffer_uploads(cmd, submit_value, nullptr);
 }
 
 }  // namespace pvk

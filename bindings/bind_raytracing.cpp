@@ -100,6 +100,80 @@ void bind_raytracing(nb::module_& m, nb::class_<pvk::Renderer>& cls) {
             "Replace the instances: each one is a RayGeometry, or a tuple (geometry, transform"
             "[, custom_index[, mask]]) where transform is (x, y), (x, y, z) or a 3×4 matrix. "
             "The scene is rebuilt at the next end_frame(), before anything is drawn.")
+        .def(
+            "set_instances_array",
+            [](PyRayScene& s, nb::handle geometries, nb::handle transforms,
+               nb::handle geometry_index, nb::handle custom_index, nb::handle mask) {
+                pvk::RayTracing& rt = s.get();
+                std::vector<pvk::Handle> geoms;
+                auto add_geometry = [&](nb::handle g) {
+                    if (!nb::isinstance<PyRayGeometry>(g))
+                        throw nb::type_error("geometries: a RayGeometry or a sequence of them");
+                    const PyRayGeometry& geo = nb::cast<const PyRayGeometry&>(g);
+                    geo.get();
+                    if (geo.rt != s.rt) throw nb::value_error("this RayGeometry belongs to another renderer");
+                    geoms.push_back(geo.handle);
+                };
+                if (nb::isinstance<PyRayGeometry>(geometries)) add_geometry(geometries);
+                else for (nb::handle g : nb::borrow<nb::iterable>(geometries)) add_geometry(g);
+                if (geoms.empty()) throw nb::value_error("geometries is empty");
+
+                // Transforms: (n, 2) / (n, 3) translations or (n, 3, 4) row-major matrices.
+                nb::module_ np = nb::module_::import_("numpy");
+                nb::object t = np.attr("ascontiguousarray")(transforms, "dtype"_a = "float32");
+                const nb::tuple shape = nb::cast<nb::tuple>(t.attr("shape"));
+                if (nb::len(shape) < 2)
+                    throw nb::value_error("transforms: an (n, 2), (n, 3) or (n, 3, 4) array");
+                const std::size_t n = nb::cast<std::size_t>(shape[0]);
+                std::size_t per = 1;
+                for (std::size_t i = 1; i < nb::len(shape); ++i) per *= nb::cast<std::size_t>(shape[i]);
+                if (per != 2 && per != 3 && per != 12)
+                    throw nb::value_error("transforms: an (n, 2), (n, 3) or (n, 3, 4) array");
+                nb::object tflat = t.attr("reshape")(-1);
+                const FloatArray tf = nb::cast<FloatArray>(tflat);
+
+                auto indices = [&](nb::handle obj, const char* what, nb::object& keep) -> const std::uint32_t* {
+                    if (obj.is_none()) return nullptr;
+                    keep = flat_array(obj, "uint32");
+                    const IndexArray a = nb::cast<IndexArray>(keep);
+                    if (a.shape(0) != n)
+                        throw nb::value_error((std::string(what) + ": one value per instance").c_str());
+                    return a.data();
+                };
+                nb::object keep_g, keep_c, keep_m;
+                const std::uint32_t* gi = indices(geometry_index, "geometry_index", keep_g);
+                const std::uint32_t* ci = indices(custom_index, "custom_index", keep_c);
+                const std::uint32_t* mi = indices(mask, "mask", keep_m);
+
+                std::vector<pvk::RayInstance> list(n);
+                const float* src = tf.data();
+                for (std::size_t i = 0; i < n; ++i, src += per) {
+                    pvk::RayInstance& out = list[i];
+                    const std::uint32_t g = gi ? gi[i] : 0u;
+                    if (g >= geoms.size())
+                        throw nb::value_error("geometry_index points past the geometries list");
+                    out.geometry = geoms[g];
+                    if (per == 12) {
+                        std::memcpy(out.transform.data(), src, sizeof(float) * 12);
+                    } else {
+                        out.transform[3] = src[0];
+                        out.transform[7] = src[1];
+                        if (per == 3) out.transform[11] = src[2];
+                    }
+                    if (ci) out.custom_index = ci[i];
+                    if (mi) {
+                        if (mi[i] > 0xFF) throw nb::value_error("a ray instance mask is 8 bits (0..255)");
+                        out.mask = static_cast<std::uint8_t>(mi[i]);
+                    }
+                }
+                rt.set_instances(s.handle, std::move(list));
+            },
+            "geometries"_a, "transforms"_a, "geometry_index"_a = nb::none(),
+            "custom_index"_a = nb::none(), "mask"_a = nb::none(),
+            "Replace the instances from arrays, without a Python object per instance. "
+            "geometries: a RayGeometry or a list of them; transforms: (n, 2) or (n, 3) "
+            "translations, or (n, 3, 4) row-major matrices; geometry_index: (n,) indices into "
+            "geometries (default 0); custom_index: (n,) 24-bit values; mask: (n,) 8-bit masks.")
         .def_prop_ro("instance_count", [](const PyRayScene& s) { return s.get().instance_count(s.handle); })
         .def_prop_ro("max_instances", [](const PyRayScene& s) { return s.get().max_instances(s.handle); })
         .def_prop_ro("address", &PyRayScene::address,

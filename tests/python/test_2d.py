@@ -374,3 +374,69 @@ def test_many_sprites_stay_one_draw_call(window, renderer):
     sprites["size"] = 2
     capture(window, renderer, lambda: renderer.draw_sprites(sprites))
     assert renderer.frame_stats == {"sprites": 6000, "draw_calls": 2, "passes": 2, "dispatches": 0}
+
+
+# ---------------------------------------------------------------- sprites from a Buffer
+
+
+@pytest.mark.parametrize("memory", [pv.BufferMemory.DYNAMIC, pv.BufferMemory.GPU])
+def test_draw_sprites_from_buffer(window, renderer, memory):
+    sprites = pv.sprite_array(4, color=(0, 255, 0))
+    sprites["pos"] = [(0, 0), (32, 0), (0, 32), (32, 32)]
+    sprites["size"] = 32
+    sprites["color"][3] = pv.pack_color((255, 0, 0))
+    buf = renderer.create_buffer(sprites.nbytes, memory=memory)
+    buf.write(sprites)
+
+    cap = capture(window, renderer, lambda: renderer.draw_sprites(buf))
+    assert px(cap, 16, 16) == GREEN and px(cap, 48, 48) == RED
+    assert renderer.frame_stats["sprites"] == 4
+
+    cap = capture(window, renderer, lambda: renderer.draw_sprites(buf, count=1, first=3))
+    assert px(cap, 16, 16) == (0, 0, 0, 255) and px(cap, 48, 48) == RED
+
+    def errors():
+        with pytest.raises(PyVkGameError, match="holds 4 sprites"):
+            renderer.draw_sprites(buf, count=2, first=3)
+        with pytest.raises(TypeError, match="Buffer"):
+            renderer.draw_sprites(sprites, count=1)
+
+    capture(window, renderer, errors)
+
+
+def test_buffer_sprites_do_not_merge_with_frame_sprites(window, renderer):
+    sprites = pv.sprite_array(1, color=(255, 0, 0))
+    sprites["size"] = 8
+    buf = renderer.create_buffer(sprites.nbytes, memory=pv.BufferMemory.GPU)
+    buf.write(sprites)
+
+    def draw():
+        renderer.draw_rect(40, 40, 8, 8, (0, 255, 0))
+        renderer.draw_sprites(buf)
+        renderer.draw_rect(50, 50, 8, 8, (0, 0, 255))
+
+    cap = capture(window, renderer, draw)
+    assert px(cap, 4, 4) == RED and px(cap, 44, 44) == GREEN and px(cap, 54, 54) == BLUE
+    assert renderer.frame_stats["draw_calls"] == 4  # three runs + the window pass
+
+
+def test_sprite_buffer_growth_keeps_earlier_sprites(window, renderer):
+    def draw():
+        renderer.draw_rect(0, 0, 32, 32, (255, 0, 0))  # written before the buffer grows
+        many = pv.sprite_array(50_000, color=(0, 0, 0, 0))
+        renderer.draw_sprites(many)
+        renderer.draw_rect(32, 32, 32, 32, (0, 255, 0))
+
+    cap = capture(window, renderer, draw)
+    assert px(cap, 16, 16) == RED and px(cap, 48, 48) == GREEN
+    assert renderer.frame_stats["sprites"] == 50_002
+
+
+@needs_font
+def test_font_atlas_spills_onto_new_pages(window, renderer):
+    font = renderer.load_font(FONT, 1024)  # a few dozen glyphs fill a 4096x4096 page
+    text = "".join(chr(c) for c in range(0x21, 0x7F))
+    font.preload(text)
+    assert font.page_count >= 2 and font.atlas_size[0] <= 4096
+    capture(window, renderer, lambda: renderer.draw_text(font, text, 0, 0))
+    assert renderer.frame_stats["draw_calls"] == 2  # every page in one sprite run (bindless)

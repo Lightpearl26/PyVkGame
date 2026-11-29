@@ -28,9 +28,10 @@ class Fonts:
   a camera (it would blur).
 - `load_font(path, size)` reads TTF, OTF and anything FreeType supports;
   `font_from_bytes(data, size)` does the same from memory.
-- Glyphs are rasterised the first time they are drawn and packed into a glyph atlas (up to
-  4096²). `preload(chars)` does it up front: no hitch on first use, and no risk of the atlas
-  growing in the middle of a frame (which can show old glyphs for one frame).
+- Glyphs are rasterised the first time they are drawn and packed into glyph atlas pages
+  (each grows up to 4096², then a new page starts, so even thousands of CJK characters fit).
+  `preload(chars)` does it up front: no hitch on first use, and no risk of the atlas growing
+  in the middle of a frame (which can show old glyphs for one frame).
 - Any Unicode the font contains works: accents, `œ`, `…`, `—`, kerning included.
 
 `find_font()` picks the `--font` argument or a system font. A shipped game would bundle its

@@ -154,11 +154,17 @@ LIGHT_DTYPE = np.dtype([("pos_radius", np.float32, 4), ("color", np.float32, 4)]
 FRAMES_IN_FLIGHT = 2
 
         self.buffers = [
-            renderer.create_buffer(MAX_LIGHTS * LIGHT_DTYPE.itemsize)
+            renderer.create_buffer(
+                MAX_LIGHTS * LIGHT_DTYPE.itemsize, memory=pv.BufferMemory.DYNAMIC
+            )
             for _ in range(FRAMES_IN_FLIGHT)
         ]
         self.lights = np.zeros(MAX_LIGHTS, LIGHT_DTYPE)
 ```
+
+`BufferMemory.DYNAMIC` suits data the CPU rewrites every frame and every pixel reads: the
+CPU writes it sequentially, and it sits in video memory when the GPU has resizable BAR. (The
+default, `SHARED`, is cached system RAM: better for data the CPU reads back.)
 
 Why two buffers? The CPU prepares frame N+1 while the GPU may still be running frame N. If
 both used one buffer, writing frame N+1's lights could change the lights of a frame being

@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 import pyvkgame as pv
-from pyvkgame import ShaderStage, TextureFormat
+from pyvkgame import PyVkGameError, ShaderStage, TextureFormat
 from pyvkgame.raytracing import translation, wall_boxes, wall_segments
 
 # Each pixel: white when it sees the light, black when a wall is in the way.
@@ -215,3 +215,51 @@ def test_ray_query_can_be_turned_off(monkeypatch):
         assert not r.ray_query_supported
         with pytest.raises(pv.PyVkGameError, match="ray_query_supported"):
             r.create_ray_scene()
+
+
+@pytest.mark.gui
+def test_set_instances_array_matches_tuples(window, renderer):
+    wall = renderer.create_ray_geometry(*wall_segments([(40, 0, 40, 64)]))
+    other = renderer.create_ray_geometry(*wall_segments([(0, 0, 0, 64)]))
+    scene = renderer.create_ray_scene()
+    scene.set_instances([(wall, None, 7), (wall, (-20, 0, 0), 9, 0x02)])
+    expected = trace_row(window, renderer, scene)
+    expected_masked = trace_row(window, renderer, scene, mask=0x01)
+
+    scene.set_instances_array(
+        [other, wall],
+        np.array([(0, 0, 0), (-20, 0, 0)], np.float32),
+        geometry_index=[1, 1],
+        custom_index=[7, 9],
+        mask=[0xFF, 0x02],
+    )
+    assert scene.instance_count == 2
+    for got, want in zip(trace_row(window, renderer, scene), expected, strict=True):
+        np.testing.assert_array_equal(got, want)
+    masked = trace_row(window, renderer, scene, mask=0x01)
+    for got, want in zip(masked, expected_masked, strict=True):
+        np.testing.assert_array_equal(got, want)
+
+    # 3x4 matrices, one geometry for all, and an empty scene.
+    scene.set_instances_array(wall, np.stack([translation(-20, 0)] * 3))
+    assert scene.instance_count == 3
+    scene.set_instances_array(wall, np.zeros((0, 2), np.float32))
+    assert scene.instance_count == 0
+
+
+@pytest.mark.gui
+def test_set_instances_array_errors(window, renderer):
+    wall = renderer.create_ray_geometry(*wall_segments([(40, 0, 40, 64)]))
+    scene = renderer.create_ray_scene(max_instances=2)
+    with pytest.raises(ValueError, match="transforms"):
+        scene.set_instances_array(wall, np.zeros((2, 5), np.float32))
+    with pytest.raises(ValueError, match="geometry_index"):
+        scene.set_instances_array(wall, np.zeros((2, 2)), geometry_index=[0, 1])
+    with pytest.raises(ValueError, match="one value per instance"):
+        scene.set_instances_array(wall, np.zeros((2, 2)), custom_index=[1])
+    with pytest.raises(ValueError, match="8 bits"):
+        scene.set_instances_array(wall, np.zeros((1, 2)), mask=[256])
+    with pytest.raises(TypeError, match="RayGeometry"):
+        scene.set_instances_array([42], np.zeros((1, 2)))
+    with pytest.raises(PyVkGameError, match="at most 2"):
+        scene.set_instances_array(wall, np.zeros((3, 2)))

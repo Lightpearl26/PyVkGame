@@ -153,7 +153,7 @@ void Renderer::close() {
     destroy_frames();
     swapchain_.reset();
     commands_.clear();
-    sprites_.clear();
+    sprite_count_ = 0;
     sprite_buffers_.reset();
     fullscreen_vs_.reset();
     shaders_.reset();
@@ -457,7 +457,7 @@ void Renderer::dispatch(Handle pipeline, std::uint32_t x, std::uint32_t y, std::
 
 SpriteInstance* Renderer::push_sprites(std::size_t count) {
     require_frame("Drawing");
-    const std::size_t first = sprites_.size();
+    const std::size_t first = sprite_count_;
     if (first + count > std::numeric_limits<std::uint32_t>::max()) throw Error("Too many sprites");
     if (target_.is_null() && scale_mode_ == ScaleMode::Dlss) {  // DLSS motion camera vote
         auto it = std::find_if(canvas_cameras_.begin(), canvas_cameras_.end(),
@@ -465,14 +465,17 @@ SpriteInstance* Renderer::push_sprites(std::size_t count) {
         if (it == canvas_cameras_.end()) canvas_cameras_.emplace_back(camera_, count);
         else it->second += count;
     }
+    // Sprites go straight into the frame's mapped instance buffer.
+    SpriteInstance* base = sprite_buffers_->reserve(current_frame_, first + count, first);
+    sprite_count_ = first + count;
     // Extend the previous run when nothing changed, so consecutive sprites share a draw call.
     if (!commands_.empty()) {
         Command& last = commands_.back();
-        if (last.kind == CommandKind::Sprites && last.blend == sprite_blend_ &&
-            last.camera == camera_ && last.first_sprite + last.sprite_count == first) {
+        if (last.kind == CommandKind::Sprites && last.sprite_source == 0 &&
+            last.blend == sprite_blend_ && last.camera == camera_ &&
+            last.first_sprite + last.sprite_count == first) {
             last.sprite_count += static_cast<std::uint32_t>(count);
-            sprites_.resize(first + count);
-            return sprites_.data() + first;
+            return base + first;
         }
     }
     Command c;
@@ -482,8 +485,34 @@ SpriteInstance* Renderer::push_sprites(std::size_t count) {
     c.blend = sprite_blend_;
     c.camera = camera_;
     commands_.push_back(c);
-    sprites_.resize(first + count);
-    return sprites_.data() + first;
+    return base + first;
+}
+
+void Renderer::draw_sprite_buffer(Handle buffer, std::uint32_t first, std::uint32_t count) {
+    require_frame("draw_sprites()");
+    const GpuBuffer* b = resources_->buffer(buffer);
+    if (b == nullptr) throw Error("Buffer was released");
+    const VkDeviceSize available = b->size / sizeof(SpriteInstance);
+    if (first > available || count > available - first)
+        throw Error("draw_sprites(): the buffer holds " + std::to_string(available) +
+                    " sprites, asked for " + std::to_string(first) + " + " + std::to_string(count));
+    if (count == 0) return;
+    if (target_.is_null() && scale_mode_ == ScaleMode::Dlss) {
+        auto it = std::find_if(canvas_cameras_.begin(), canvas_cameras_.end(),
+                               [&](const auto& e) { return e.first == camera_; });
+        if (it == canvas_cameras_.end()) canvas_cameras_.emplace_back(camera_, count);
+        else it->second += count;
+    }
+    // A released buffer is destroyed only after the frames that may use it: recording its
+    // address now is safe.
+    Command c;
+    c.kind = CommandKind::Sprites;
+    c.sprite_source = b->address;
+    c.first_sprite = first;
+    c.sprite_count = count;
+    c.blend = sprite_blend_;
+    c.camera = camera_;
+    commands_.push_back(c);
 }
 
 double Renderer::time() const noexcept { return now_seconds() - start_time_; }
@@ -659,8 +688,13 @@ std::pair<float, float> Renderer::draw_text(Font& font, std::u32string_view text
     const TextLayout layout = font.layout(text, options);
     font.flush();
     if (!layout.glyphs.empty()) {
-        const TextureInfo* atlas = resources_->texture_info(font.texture());
-        if (atlas == nullptr) throw Error("Font was released");
+        // Bindless index of every atlas page (glyphs of several pages share one sprite run).
+        std::vector<std::uint32_t> pages(font.page_count());
+        for (std::size_t i = 0; i < pages.size(); ++i) {
+            const TextureInfo* atlas = resources_->texture_info(font.texture(i));
+            if (atlas == nullptr) throw Error("Font was released");
+            pages[i] = atlas->index;
+        }
         SpriteInstance* out = push_sprites(layout.glyphs.size());
         const std::uint32_t sampler = sampler_shape(sampler_index(Filter::Linear, Wrap::Clamp),
                                                     SpriteShape::Texture);
@@ -677,7 +711,7 @@ std::pair<float, float> Renderer::draw_text(Font& font, std::u32string_view text
             s.uv[2] = g.u1;
             s.uv[3] = g.v1;
             s.color = color;
-            s.texture = atlas->index;
+            s.texture = pages[g.page];
             s.sampler_shape = sampler;
         }
     }
@@ -727,7 +761,7 @@ bool Renderer::begin_frame() {
     ensure_canvas();
     prepare_dlss();
     commands_.clear();
-    sprites_.clear();
+    sprite_count_ = 0;
     labels_.clear();
     canvas_cameras_.clear();
     label_depth_ = 0;
@@ -888,7 +922,7 @@ void Renderer::record_passes(VkCommandBuffer cmd, VkDeviceAddress sprite_address
                     bound = p->handle;
                 }
                 SpritePush push{};
-                push.sprites = sprite_address;
+                push.sprites = c.sprite_source != 0 ? c.sprite_source : sprite_address;
                 push.target_size[0] = float(extent.width);
                 push.target_size[1] = float(extent.height);
                 push.camera_pos[0] = c.camera.x;
@@ -1051,8 +1085,7 @@ std::optional<Capture> Renderer::end_frame(bool capture) {
     while (label_depth_ > 0) pop_label_unchecked();
     resources_->record_uploads(cmd, submit_value);
     ray_tracing_->record_builds(cmd, current_frame_);  // acceleration structures, then passes
-    const VkDeviceAddress sprite_address =
-        sprite_buffers_->upload(current_frame_, sprites_.data(), sprites_.size());
+    const VkDeviceAddress sprite_address = sprite_buffers_->finish(current_frame_, sprite_count_);
     record_passes(cmd, sprite_address);
     const Handle post = record_post_effects(cmd);
     Filter present_filter = scale_filter_;
@@ -1087,7 +1120,7 @@ std::optional<Capture> Renderer::end_frame(bool capture) {
                    VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
     check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
     commands_.clear();
-    sprites_.clear();
+    sprite_count_ = 0;
 
     // Submit: wait for the acquired image, signal present + the GPU timeline.
     VkSemaphore finished = render_finished_[image_index_];

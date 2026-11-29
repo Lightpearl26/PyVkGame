@@ -153,7 +153,9 @@ void bind_2d(nb::module_& m) {
         .def_prop_ro("glyph_count", [](const PyFont& f) { return f.get().glyph_count(); })
         .def_prop_ro("atlas_size", [](const PyFont& f) {
             return std::make_pair(f.get().atlas_width(), f.get().atlas_height());
-        })
+        }, "Size of the newest atlas page (pages grow from 512² to 4096²).")
+        .def_prop_ro("page_count", [](const PyFont& f) { return f.get().page_count(); },
+                     "Atlas pages in use (a new 4096² page starts when the last one is full).")
         .def(
             "measure",
             [](PyFont& f, const std::string& text, float max_width, float line_spacing) {
@@ -265,7 +267,17 @@ void bind_renderer_2d(nb::class_<pvk::Renderer>& cls) {
             "color: tint as (r, g, b[, a]) in 0..1, ints in 0..255 (when one exceeds 1), or '#rrggbb[aa]'.")
         .def(
             "draw_sprites",
-            [](pvk::Renderer& r, nb::handle data) {
+            [](pvk::Renderer& r, nb::handle data, std::optional<std::uint32_t> count,
+               std::uint32_t first) -> std::size_t {
+                if (nb::isinstance<PyBuffer>(data)) {  // sprites already in GPU memory
+                    const PyBuffer& b = nb::cast<const PyBuffer&>(data);
+                    const std::uint64_t available = b.get().size / sizeof(pvk::SpriteInstance);
+                    const std::uint64_t n = count ? *count : (first < available ? available - first : 0);
+                    r.draw_sprite_buffer(b.handle, first, static_cast<std::uint32_t>(n));
+                    return static_cast<std::size_t>(n);
+                }
+                if (count || first != 0)
+                    throw nb::type_error("count and first only apply when drawing from a Buffer");
                 Py_buffer view{};
                 if (PyObject_GetBuffer(data.ptr(), &view, PyBUF_C_CONTIGUOUS) != 0) throw nb::python_error();
                 const std::size_t bytes = static_cast<std::size_t>(view.len);
@@ -283,9 +295,12 @@ void bind_renderer_2d(nb::class_<pvk::Renderer>& cls) {
                 PyBuffer_Release(&view);
                 return n;
             },
-            "sprites"_a,
+            "sprites"_a, "count"_a = nb::none(), "first"_a = 0,
             "Queue many sprites at once from a numpy array of pyvkgame.SPRITE_DTYPE (or raw "
-            "64-byte records). Returns how many were queued.")
+            "64-byte records), copied once into the frame's GPU buffer. Or draw `count` "
+            "sprites (default: all) starting at record `first` straight from a Buffer, with "
+            "no copy: static scenery, or sprites written by a compute shader. Returns how "
+            "many were queued.")
         .def(
             "draw_rect",
             [](pvk::Renderer& r, float x, float y, float w, float h, nb::handle color, float thickness) {

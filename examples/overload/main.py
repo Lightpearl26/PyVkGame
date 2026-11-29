@@ -28,6 +28,7 @@ Options:
     --window WxH          window size (default 1600x900; the canvas is always 1920x1080)
     --no-vsync            uncapped frame rate (always off in --stress)
     --no-ray-queries      lights without ray-traced shadows
+    --particle-memory M   gpu (default) or shared: where the particle buffer lives
     --validation          turn the Vulkan validation layer on
     --font PATH           HUD font
 
@@ -96,6 +97,7 @@ class Knobs:
 
     bullets: int = 0  # floor of live enemy bullets
     raw_sprites: int = 0  # a static sprite array drawn as-is (engine path only)
+    buffer_sprites: int = 0  # static sprites kept in a GPU Buffer (no per-frame copy)
     particles: int = 0  # ambient GPU particles
     draw_calls: int = 0  # 32768 dots drawn in this many alternating-blend batches
     texts: int = 0  # floor of floating damage numbers
@@ -204,7 +206,8 @@ class Overload:
         self._effect_chain_len = -1
 
         self.lighting = Lighting(r, ray_queries=not args.no_ray_queries)
-        self.swarm = Swarm(r)
+        memory = {"gpu": pv.BufferMemory.GPU, "shared": pv.BufferMemory.SHARED}
+        self.swarm = Swarm(r, memory=memory[args.particle_memory])
         self.enemy_shots = Bullets(8192)
         self.player_shots = Bullets(2048)
         self.enemies = Enemies()
@@ -214,6 +217,7 @@ class Overload:
         self.autoplay = args.autoplay or self.stress_mode
         self.god = args.god or self.stress_mode
         self.raw_field: np.ndarray | None = None
+        self.sprite_buffer: pv.Buffer | None = None
         self.dot_field: np.ndarray | None = None
         self.churn_live: list[pv.Texture] = []
         self.extra_draw = None  # callable(renderer) used by capacity probes
@@ -733,6 +737,8 @@ class Overload:
 
         if k.raw_sprites:
             self._draw_raw(k.raw_sprites)
+        if k.buffer_sprites:
+            self._draw_buffer_sprites(k.buffer_sprites)
         if k.draw_calls:
             self._draw_fragmented(k.draw_calls)
 
@@ -828,6 +834,28 @@ class Overload:
         r.camera = None
         r.sprite_blend = BlendMode.ADDITIVE
         r.draw_sprite(src, 0, 0, W, H, color=(1.0, 1.0, 1.0, 0.6))
+
+    def _draw_buffer_sprites(self, count: int) -> None:
+        """Static sprites uploaded once into a GPU buffer, then drawn with no copy."""
+        buf = self.sprite_buffer
+        if buf is None or buf.size < count * pv.SPRITE_DTYPE.itemsize:
+            if buf is not None:
+                buf.release()
+            buf = self.renderer.create_buffer(
+                count * pv.SPRITE_DTYPE.itemsize, memory=pv.BufferMemory.GPU
+            )
+            rng = np.random.default_rng(1)
+            chunk = 1 << 20
+            for start in range(0, count, chunk):  # build and upload 1M sprites at a time
+                n = min(chunk, count - start)
+                f = pv.sprite_array(n, texture=pv.WHITE_TEXTURE)
+                f["pos"] = rng.uniform((0, 0), (W, H), (n, 2))
+                f["size"] = 2.0
+                f["color"] = rgba(255, 190, 120, 90)
+                buf.write(f, start * pv.SPRITE_DTYPE.itemsize)
+            self.sprite_buffer = buf
+        self.renderer.sprite_blend = BlendMode.ALPHA
+        self.renderer.draw_sprites(buf, count=count)
 
     def _draw_raw(self, count: int) -> None:
         if self.raw_field is None or len(self.raw_field) != count:
@@ -1050,6 +1078,7 @@ def main() -> None:
     parser.add_argument("--window", default="1600x900")
     parser.add_argument("--no-vsync", action="store_true")
     parser.add_argument("--no-ray-queries", action="store_true")
+    parser.add_argument("--particle-memory", choices=("gpu", "shared"), default="gpu")
     parser.add_argument("--validation", action="store_true")
     parser.add_argument("--font")
     args = parser.parse_args()

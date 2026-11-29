@@ -50,7 +50,11 @@ constexpr std::uint32_t sampler_shape(std::uint32_t sampler, SpriteShape shape) 
     return (sampler & 0xFFu) | (static_cast<std::uint32_t>(shape) << 8);
 }
 
-/// Per-frame-in-flight instance buffers, grown on demand.
+/// Per-frame-in-flight instance buffers, host-mapped and grown on demand.
+///
+/// Sprites are written straight into the mapped buffer of the frame being built (one copy
+/// from the caller's data, none at submit time). The buffer for `frame` must no longer be
+/// in use by the GPU (its fence was waited in begin_frame).
 template <std::size_t Frames>
 class SpriteBuffers {
 public:
@@ -61,9 +65,13 @@ public:
     SpriteBuffers(const SpriteBuffers&) = delete;
     SpriteBuffers& operator=(const SpriteBuffers&) = delete;
 
-    /// Copy `count` sprites into frame `frame`'s buffer; returns its device address.
-    /// The buffer for `frame` must no longer be in use by the GPU (its fence was waited).
-    VkDeviceAddress upload(std::uint32_t frame, const SpriteInstance* data, std::size_t count);
+    /// Make frame `frame`'s buffer hold at least `count` sprites, keeping the first `keep`
+    /// (copied over when the buffer grows). Returns the mapped base pointer, valid until
+    /// the next reserve().
+    SpriteInstance* reserve(std::uint32_t frame, std::size_t count, std::size_t keep);
+    /// Make the first `count` sprites of the frame visible to the GPU; returns the buffer's
+    /// device address (0 when nothing was ever reserved).
+    VkDeviceAddress finish(std::uint32_t frame, std::size_t count);
     [[nodiscard]] std::size_t capacity(std::uint32_t frame) const noexcept {
         return buffers_[frame].size / sizeof(SpriteInstance);
     }

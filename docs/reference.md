@@ -346,17 +346,17 @@ as r:` closes it on exit).
 | `create_render_target(width, height) -> Texture` | A texture you can draw into with `set_target()`. Keeps its content between frames. |
 | `create_storage_texture(width, height, format=TextureFormat.RGBA16F) -> Texture` | Writable by compute shaders (`pvk_images[index]`), sampleable by everything. Starts cleared to zero. |
 | `storage_textures_supported -> bool` | The GPU supports storage images without a declared format. |
-| `create_buffer(size: int) -> Buffer` | Host-mapped GPU storage buffer of `size` bytes. |
+| `create_buffer(size: int, memory=BufferMemory.SHARED) -> Buffer` | GPU storage buffer of `size` bytes. `memory` picks where it lives: see [BufferMemory](#buffer). |
 | `load_font(path, size: int) -> Font` | TTF/OTF/… at a pixel size (FreeType). |
 | `font_from_bytes(data: bytes, size: int) -> Font` | Same, from memory. |
-| `texture_count`, `max_textures`, `buffer_count`, `pipeline_count`, `pending_deletions` | Live resources (the texture count includes the 2 built-in ones) and released resources waiting for the GPU. |
+| `texture_count`, `max_textures`, `buffer_count`, `pipeline_count`, `pending_deletions` | Live resources (the texture count includes the 2 built-in ones) and released resources waiting for the GPU. A released texture keeps its bindless slot until the GPU is done with it; when the table is full, creating a texture first waits for the submitted frames, so slots released before the current frame come back instead of raising. |
 
 ### 2D drawing
 
 | Member | Description |
 |--------|-------------|
 | `draw_sprite(texture, x, y, width=None, height=None, *, src=None, color=None, rotation=0.0, origin=(0, 0), flip_x=False, flip_y=False, filter=Filter.LINEAR, wrap=Wrap.CLAMP)` | Draws a `Texture` or an atlas `Region` with its top-left at `(x, y)`. Details in [the table below](#draw_sprite-parameters). |
-| `draw_sprites(sprites) -> int` | Queues a numpy array of `SPRITE_DTYPE` (or raw 64-byte records). Returns the count. |
+| `draw_sprites(sprites, count=None, first=0) -> int` | Queues a numpy array of `SPRITE_DTYPE` (or raw 64-byte records), copied once into the frame's GPU buffer. With a `Buffer` instead, draws `count` records (default: all) from record `first` straight from GPU memory, with no copy: static scenery, or sprites written by a compute shader. Returns the count. |
 | `draw_rect(x, y, width, height, color, thickness=0.0)` | Filled rectangle, or an outline of `thickness` pixels. |
 | `draw_line(x1, y1, x2, y2, color, thickness=1.0)` | A line (a rotated quad). |
 | `draw_circle(x, y, radius, color, thickness=0.0)` | Anti-aliased disc centred on `(x, y)`, or a ring. |
@@ -457,13 +457,29 @@ GPU no longer uses it).
 
 ## Buffer
 
+`BufferMemory` (argument of `create_buffer`) says where the buffer lives:
+
+| Value | CPU access | GPU speed | Use it for |
+|-------|------------|-----------|------------|
+| `SHARED` (default) | mapped, cached: fast reads and writes | slow: usually system RAM, reached over PCIe (~2.4 GB/s measured for a compute shader on an RTX 5060 Ti) | small data both sides read, results the CPU reads back often |
+| `DYNAMIC` | mapped, write-combined: fast sequential writes, slow reads | fast: video memory when the GPU has resizable BAR | data the CPU rewrites every frame (lights, instances) |
+| `GPU` | not mapped: `write()` is staged, `read()` waits for the GPU | fastest (~420 GB/s measured) | data the GPU keeps rewriting (particles, simulations, GPU-built sprites), static data uploaded once |
+
 | Member | Description |
 |--------|-------------|
 | `size` | Bytes. |
 | `address` | GPU device address (what a `buffer_reference` push constant receives). |
-| `write(data, offset=0)` | Copies bytes (`bytes`, `bytearray`, numpy array, any buffer object) into the buffer. Frames submitted afterwards see them; don't overwrite data a frame in flight still reads (use one buffer per frame in flight). |
-| `read(size=-1, offset=0) -> bytes` | Copies bytes out. Call `renderer.wait_idle()` first to see the GPU's latest writes. |
+| `memory` | The `BufferMemory` it was created with. |
+| `mapped` | The CPU writes and reads it directly (`SHARED`, `DYNAMIC`). |
+| `device_local` | The allocation landed in video memory. |
+| `write(data, offset=0)` | Copies bytes (`bytes`, `bytearray`, numpy array, any buffer object) into the buffer. Frames submitted afterwards see them. Mapped buffers are written in place: don't overwrite data a frame in flight still reads (use one buffer per frame in flight). `GPU` buffers get a staging copy that runs before the next frame's commands, in order. |
+| `read(size=-1, offset=0) -> bytes` | Copies bytes out. For mapped buffers, call `renderer.wait_idle()` first to see the GPU's latest writes. `GPU` buffers wait for the GPU by themselves (and see pending writes). |
 | `release()` | Frees it once the GPU is done with it. |
+
+`GPU` buffers start zeroed. `SHARED` and `DYNAMIC` buffers start with undefined contents. `SHARED` buffers are limited to 4 GiB − 64 MiB: on Windows,
+the NVIDIA driver (610.88) returns broken mappings for host-cached allocations of about 4 GiB
+and more once large textures have been freed (an access violation, with no Vulkan error), so
+`create_buffer` refuses them. `DYNAMIC` and `GPU` buffers can be larger.
 
 ## Shader
 
@@ -534,7 +550,8 @@ Camera(x=0.0, y=0.0, zoom=1.0, rotation=0.0)      # all four are rw properties
 | `size` | Pixel size given at load time. |
 | `line_height`, `ascender`, `descender` | Metrics in pixels. |
 | `family` | Family name from the font file. |
-| `glyph_count`, `atlas_size` | Glyphs rasterised so far and the glyph atlas size (grows up to 4096²). |
+| `glyph_count`, `atlas_size` | Glyphs rasterised so far, and the size of the newest atlas page (grows from 512² to 4096²). |
+| `page_count` | Atlas pages in use. When a 4096² page is full a new one starts (up to 32), so large alphabets (CJK) keep working; glyphs of every page still share one sprite run. |
 | `measure(text, max_width=0.0, line_spacing=1.0) -> (w, h)` | Size of the text box, with wrapping when `max_width` > 0. |
 | `wrap(text, max_width) -> list[str]` | Lines no wider than `max_width` (words are kept whole when possible). |
 | `preload(text)` | Rasterises these characters now. |
@@ -595,6 +612,7 @@ index), colour (packed int or any colour) and sampler.
 | Member | Description |
 |--------|-------------|
 | `set_instances(instances)` | Replaces the instances. Each item: a `RayGeometry`, or a tuple `(geometry, transform[, custom_index[, mask]])`. `transform`: `(x, y)`, `(x, y, z)` or a 3×4 row-major matrix. `custom_index`: 24-bit int returned by `pvk_trace`. `mask`: 8-bit cull mask (default `0xFF`). The scene is rebuilt at the start of the next frame. |
+| `set_instances_array(geometries, transforms, geometry_index=None, custom_index=None, mask=None)` | Same, from arrays, with no Python object per instance (about 80× faster: 65,536 instances in ~1.2 ms instead of ~100 ms). `geometries`: a `RayGeometry` or a list of them; `transforms`: `(n, 2)` or `(n, 3)` translations, or `(n, 3, 4)` row-major matrices; `geometry_index`: `(n,)` indices into `geometries` (default 0); `custom_index`: `(n,)` 24-bit values; `mask`: `(n,)` 8-bit masks. |
 | `instance_count`, `max_instances` | Current and maximum instances. |
 | `address` | Device address: what a `uint64_t` push constant receives (passing the scene object does the same). |
 | `release()` | Frees the scene. |
@@ -658,6 +676,7 @@ index), colour (packed int or any colour) and sampler.
 | `TextAlign` | `LEFT`, `CENTER`, `RIGHT` |
 | `Topology` | `TRIANGLES`, `TRIANGLE_STRIP`, `LINES`, `POINTS` (set `gl_PointSize`) |
 | `ShaderStage` | `VERTEX`, `FRAGMENT`, `COMPUTE` |
+| `BufferMemory` | `SHARED` (host-cached, the default), `DYNAMIC` (CPU-written, fast GPU reads), `GPU` (device-local, fastest for the GPU). See [Buffer](#buffer). |
 | `TextureFormat` | `RGBA8_SRGB`, `RGBA8`, `RGBA16F`, `RGBA32F`, `R32F` |
 | `CursorMode` | `NORMAL`, `HIDDEN`, `DISABLED` |
 | `MouseButton` (IntEnum) | `LEFT`, `RIGHT`, `MIDDLE`, `BUTTON_4` … `BUTTON_8` |

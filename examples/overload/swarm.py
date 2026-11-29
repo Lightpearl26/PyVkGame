@@ -20,12 +20,18 @@ BURST_DTYPE = np.dtype([("pos_speed", np.float32, 4), ("info", np.uint32, 4)])
 MAX_BURSTS = 256
 BUFFER_SETS = 3  # >= frames in flight
 WORKGROUP = 256  # local_size_x in swarm.comp
-ZERO_CHUNK = 64 << 20
 
 
 class Swarm:
-    def __init__(self, renderer: pv.Renderer, ring_size: int = 1 << 16, ambient: int = 0):
+    def __init__(
+        self,
+        renderer: pv.Renderer,
+        ring_size: int = 1 << 16,
+        ambient: int = 0,
+        memory: pv.BufferMemory = pv.BufferMemory.GPU,
+    ):
         self.renderer = renderer
+        self.memory = memory  # GPU (fast); SHARED reproduces the old system-RAM behaviour
         self.ring_size = ring_size
         self.ambient = 0
         self.capacity = 0
@@ -35,8 +41,10 @@ class Swarm:
         self.pending_count = 0
         self.dropped = 0
         self.seed = 1
-        self.burst_buffers = [
-            renderer.create_buffer(MAX_BURSTS * BURST_DTYPE.itemsize) for _ in range(BUFFER_SETS)
+        burst_bytes = MAX_BURSTS * BURST_DTYPE.itemsize
+        self.burst_buffers = [  # written by the CPU each frame, read by the GPU
+            renderer.create_buffer(burst_bytes, memory=pv.BufferMemory.DYNAMIC)
+            for _ in range(BUFFER_SETS)
         ]
         self.move = renderer.create_compute_pipeline(SHADERS / "swarm.comp", name="swarm.move")
         self.pipeline = renderer.create_pipeline(
@@ -60,13 +68,14 @@ class Swarm:
         needed = self.ring_size + ambient
         if needed > self.capacity:
             capacity = max(needed, self.capacity * 2, 1 << 17)
-            buffer = self.renderer.create_buffer(capacity * PARTICLE_BYTES)
-            # Host-mapped memory is not guaranteed to be zero: the shader treats a zero
-            # "max life" as "not initialised yet", so clear the buffer once.
-            zeros = bytes(min(ZERO_CHUNK, capacity * PARTICLE_BYTES))
-            for offset in range(0, capacity * PARTICLE_BYTES, len(zeros)):
-                n = min(len(zeros), capacity * PARTICLE_BYTES - offset)
-                buffer.write(zeros[:n] if n < len(zeros) else zeros, offset)
+            # Only the GPU touches particles: device-local memory, which starts zeroed (the
+            # shader reads a zero "max life" as "not initialised yet"). A SHARED buffer is
+            # host memory with no such guarantee: clear it by hand.
+            buffer = self.renderer.create_buffer(capacity * PARTICLE_BYTES, memory=self.memory)
+            if buffer.mapped:
+                zeros = bytes(min(64 << 20, buffer.size))
+                for offset in range(0, buffer.size, len(zeros)):
+                    buffer.write(zeros[: min(len(zeros), buffer.size - offset)], offset)
             if self.buffer is not None:
                 self.buffer.release()  # freed once the frames in flight are done with it
             self.buffer, self.capacity = buffer, capacity

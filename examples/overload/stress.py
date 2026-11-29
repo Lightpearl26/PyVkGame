@@ -8,7 +8,7 @@ passes while the average FPS stays at or above ``--threshold``; the first level 
 (or the first error) ends the dimension, unless ``--to-failure`` keeps climbing.
 
 Capacity probes look for hard limits instead of frame rates: how many bindless textures
-can exist (and be drawn in one call), how many glyphs fit a font atlas, how large a
+can exist (and be drawn in one call), how a font atlas copes with ~21,000 glyphs, how large a
 single buffer can be.
 """
 
@@ -51,6 +51,12 @@ DIMENSIONS: dict[str, Dimension] = {
         "Static SPRITE_DTYPE array drawn every frame (engine path only)",
         "sprites",
         (100_000, 250_000, 500_000, 1_000_000, 2_000_000, 4_000_000, 8_000_000, 16_000_000),
+    ),
+    "buffer_sprites": Dimension(
+        "buffer_sprites",
+        "Static sprites kept in a GPU Buffer, drawn with draw_sprites(buffer): no copy",
+        "sprites",
+        (1_000_000, 2_000_000, 4_000_000, 8_000_000, 16_000_000, 32_000_000),
     ),
     "particles": Dimension(
         "particles",
@@ -144,8 +150,11 @@ def process_memory_mb() -> float | None:
 
         c = Counters()
         c.cb = ctypes.sizeof(c)
-        handle = ctypes.windll.kernel32.GetCurrentProcess()
-        if ctypes.windll.psapi.GetProcessMemoryInfo(handle, ctypes.byref(c), c.cb):
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p  # a pseudo-handle: (HANDLE)-1
+        get_info = kernel32.K32GetProcessMemoryInfo
+        get_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(Counters), ctypes.c_ulong]
+        if get_info(kernel32.GetCurrentProcess(), ctypes.byref(c), c.cb):
             return c.WorkingSetSize / 2**20
         return None
     try:
@@ -153,6 +162,36 @@ def process_memory_mb() -> float | None:
             return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 2**20
     except OSError:
         return None
+
+
+def free_commit_mb() -> float | None:
+    """Memory the system can still commit (RAM + page file), Windows only."""
+    if sys.platform != "win32":
+        return None
+
+    class Status(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", ctypes.c_ulong),
+            ("dwMemoryLoad", ctypes.c_ulong),
+            ("ullTotalPhys", ctypes.c_ulonglong),
+            ("ullAvailPhys", ctypes.c_ulonglong),
+            ("ullTotalPageFile", ctypes.c_ulonglong),
+            ("ullAvailPageFile", ctypes.c_ulonglong),
+            ("ullTotalVirtual", ctypes.c_ulonglong),
+            ("ullAvailVirtual", ctypes.c_ulonglong),
+            ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+        ]
+
+    s = Status()
+    s.dwLength = ctypes.sizeof(s)
+    if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(s)):
+        return s.ullAvailPageFile / 2**20
+    return None
+
+
+def probe_errors(result: dict) -> str:
+    errors = [result["error"]] if result.get("error") else []
+    return "; ".join(errors + list(result.get("errors", [])))
 
 
 def summarise(samples: list[dict]) -> dict:
@@ -262,7 +301,7 @@ class TextureProbe:
 
 
 class GlyphProbe:
-    """Rasterise CJK glyphs at 64 px until the 4096x4096 font atlas is full."""
+    """Rasterise every CJK ideograph (U+4E00..U+9FFF) at 64 px: how many atlas pages it takes."""
 
     name = "glyphs"
     CHUNK = 400
@@ -305,6 +344,7 @@ class GlyphProbe:
         f = self.font
         self.result.update(
             glyphs=f.glyph_count,
+            pages=f.page_count,
             atlas_size=f.atlas_size,
             error=error,
             preload_ms_per_400=statistics.fmean(self.preload_ms) if self.preload_ms else None,
@@ -314,32 +354,45 @@ class GlyphProbe:
 
 
 class BufferProbe:
-    """Largest single host-mapped buffer: 64 MiB, doubling up to 4 GiB (one size per frame)."""
+    """Largest single buffer, one size per frame: SHARED from 64 MiB doubling up to 4 GiB
+    (where the engine refuses: see the note on kMaxSharedBuffer), then GPU buffers of 4 and
+    8 GiB. Each one is written at its very end and read back."""
 
     name = "buffer"
+    PLAN = [("SHARED", 64 << (20 + i)) for i in range(7)] + [("GPU", 4 << 30), ("GPU", 8 << 30)]
 
     def __init__(self, game):
         self.game = game
-        self.size = 64 << 20
-        self.result: dict = {"ok": [], "error": None}
+        self.index = 0
+        self.result: dict = {"ok": [], "errors": []}
 
     def step(self, stats: dict) -> bool:
-        r = self.game.renderer
-        if self.size > 4 << 30:
+        if self.index >= len(self.PLAN):
             return True
+        kind, size = self.PLAN[self.index]
+        self.index += 1
+        r = self.game.renderer
         t0 = time.perf_counter()
+        marker = bytes([0xAB]) * 16
         try:
-            buf = r.create_buffer(self.size)
-            buf.write(b"\xab" * 16, self.size - 16)
-            ok = buf.read(16, self.size - 16) == b"\xab" * 16
+            buf = r.create_buffer(size, memory=getattr(pv.BufferMemory, kind))
+            buf.write(marker, size - 16)
+            ok = buf.read(16, size - 16) == marker
+            vram = buf.device_local
             buf.release()
         except Exception as exc:  # noqa: BLE001
-            self.result["error"] = f"{self.size >> 20} MiB: {type(exc).__name__}: {exc}"
-            return True
+            self.result["errors"].append(f"{kind} {size >> 20} MiB: {type(exc).__name__}: {exc}")
+            return False
         self.result["ok"].append(
-            {"mib": self.size >> 20, "ms": (time.perf_counter() - t0) * 1000, "readback": ok}
+            {
+                "memory": kind,
+                "mib": size >> 20,
+                "vram": vram,
+                "ms": (time.perf_counter() - t0) * 1000,
+                "readback": ok,
+                "free_commit_mb": free_commit_mb(),
+            }
         )
-        self.size *= 2
         return False
 
 
@@ -573,7 +626,7 @@ class StressLadder:
                 out.append(f"| {name} | {limit} | {stop} |")
             else:
                 out.append(
-                    f"| {name} (probe) | see below | {res.get('result', {}).get('error') or ''} |"
+                    f"| {name} (probe) | see below | {probe_errors(res.get('result', {}))} |"
                 )
         for name, res in self.results.items():
             out += ["", f"## {name}", ""]

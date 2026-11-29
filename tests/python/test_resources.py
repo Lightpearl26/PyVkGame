@@ -247,3 +247,71 @@ def test_resources_outlive_renderer_safely(window, tmp_path):
         buf.read()
     tex.release()
     buf.release()
+
+
+# ---------------------------------------------------------------- buffer memory kinds
+
+
+@pytest.mark.parametrize(
+    "memory, mapped",
+    [(pv.BufferMemory.SHARED, True), (pv.BufferMemory.DYNAMIC, True), (pv.BufferMemory.GPU, False)],
+)
+def test_buffer_memory_kinds_roundtrip(renderer, memory, mapped):
+    buf = renderer.create_buffer(64, memory=memory)
+    assert buf.memory == memory and buf.mapped == mapped and buf.address != 0
+    assert repr(buf).startswith("<Buffer 64 bytes")
+    if memory == pv.BufferMemory.GPU:
+        assert buf.device_local
+        assert buf.read() == bytes(64)  # GPU buffers start zeroed
+    buf.write(b"\x01\x02\x03\x04", offset=8)
+    buf.write(b"\x09", offset=9)  # overlapping writes apply in order
+    assert buf.read(4, offset=8) == b"\x01\x09\x03\x04"
+    with pytest.raises(ValueError):
+        buf.write(b"x" * 65)
+    with pytest.raises(ValueError):
+        buf.read(8, offset=60)
+
+
+def test_default_buffer_memory_is_shared(renderer):
+    assert renderer.create_buffer(16).memory == pv.BufferMemory.SHARED
+
+
+def test_huge_shared_buffers_are_refused(renderer):
+    # Host-cached mappings of ~4 GiB break on some drivers: refused before allocating.
+    with pytest.raises(PyVkGameError, match="SHARED buffers are limited"):
+        renderer.create_buffer(4 << 30)
+
+
+def test_compute_writes_gpu_buffer(window, renderer):
+    buf = renderer.create_buffer(256 * 4, memory=pv.BufferMemory.GPU)
+    buf.write(struct.pack("4I", 7, 7, 7, 7), offset=256 * 4 - 16)  # applied before the dispatch
+    comp = renderer.create_compute_pipeline(
+        renderer.compile_shader(FILL_COMP, ShaderStage.COMPUTE, "fill.comp")
+    )
+    frame(
+        window,
+        renderer,
+        lambda: renderer.dispatch(comp, 4, push={"data": buf, "count": 252, "mul": 2}),
+    )
+    values = struct.unpack("256I", buf.read())  # read() waits for the GPU by itself
+    assert values[:252] == tuple(i * 2 for i in range(252)) and values[252:] == (7, 7, 7, 7)
+
+
+def test_released_texture_slots_are_reclaimed(window, renderer):
+    """Filling the bindless table right after releasing it waits for the GPU instead of failing."""
+    pixel = np.full((1, 1, 4), 255, np.uint8)
+    room = renderer.max_textures - renderer.texture_count
+    textures = [renderer.create_texture(pixel) for _ in range(room)]
+    with pytest.raises(PyVkGameError, match="Too many textures"):
+        renderer.create_texture(pixel)
+
+    def release_all():
+        for t in textures:
+            t.release()
+
+    frame(window, renderer, release_all)  # released inside a frame that then gets submitted
+    assert renderer.pending_deletions >= room
+    again = [renderer.create_texture(pixel) for _ in range(room)]  # no frame in between
+    assert renderer.texture_count == renderer.max_textures
+    for t in again:
+        t.release()

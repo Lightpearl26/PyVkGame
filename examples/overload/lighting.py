@@ -50,8 +50,12 @@ class Lighting:
     def _grow(self, capacity: int) -> None:
         for b in self.buffers:
             b.release()  # the GPU copy lives until the frames in flight are done
+        # Written by the CPU every frame and read by every pixel: DYNAMIC memory (video
+        # memory the CPU can write, when the GPU has resizable BAR).
+        size = capacity * LIGHT_DTYPE.itemsize
         self.buffers = [
-            self.renderer.create_buffer(capacity * LIGHT_DTYPE.itemsize) for _ in range(BUFFER_SETS)
+            self.renderer.create_buffer(size, memory=pv.BufferMemory.DYNAMIC)
+            for _ in range(BUFFER_SETS)
         ]
         lights = np.zeros(capacity, LIGHT_DTYPE)
         lights[: self.count] = self.lights[: self.count]
@@ -95,12 +99,9 @@ class Lighting:
         if k > self.scene_capacity:
             self._grow_scene(max(k, self.scene_capacity * 2))
         classes = np.searchsorted(SIZE_CLASSES, sizes).clip(0, len(SIZE_CLASSES) - 1)
-        geoms = self.geometries
-        # set_instances() takes Python objects: one tuple per instance. This is the
-        # part of the API the "occluders" stress ladder measures.
-        self.scene.set_instances(
-            [(geoms[c], (x, y)) for c, (x, y) in zip(classes.tolist(), xy.tolist(), strict=True)]
-        )
+        # One call with arrays: no Python object per instance. This is the part of the API
+        # the "occluders" stress ladder measures.
+        self.scene.set_instances_array(self.geometries, xy, geometry_index=classes)
         self.occluder_count = k
 
     # ---- drawing ------------------------------------------------------------------

@@ -30,14 +30,18 @@ class Fireflies:
         particles["info"][:, :2] = home
         particles["info"][:, 2] = rng.uniform(0, 1, self.count)  # phase
         particles["info"][:, 3] = rng.uniform(2.0, 4.0, self.count)  # size
-        # Written once, before any frame uses it: from now on only the GPU touches it.
-        self.buffer = renderer.create_buffer(particles.nbytes)
+        # Written once, before any frame uses it: from now on only the GPU touches it, so
+        # it lives in video memory (BufferMemory.GPU; the write goes through a staging copy).
+        self.buffer = renderer.create_buffer(particles.nbytes, memory=pv.BufferMemory.GPU)
         self.buffer.write(particles.tobytes())
 ```
 
 The numpy dtype mirrors the GLSL struct (two `vec4`, std430 layout). Unlike the light buffer
 of chapter 6, this one needs **no per-frame copies**: the CPU writes it once before the first
-frame, then only the GPU reads and writes it, in submission order.
+frame, then only the GPU reads and writes it, in submission order. That is why it is created
+with `memory=pv.BufferMemory.GPU`: video memory the CPU can't map, by far the fastest for a
+compute shader. The default (`SHARED`) lives in system RAM, which the GPU reaches over PCIe:
+the Overload stress test measured a compute shader 180× slower there.
 
 ### The simulation: a compute shader
 

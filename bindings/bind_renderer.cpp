@@ -186,11 +186,13 @@ void bind_renderer(nb::module_& m) {
             "Load PNG/JPEG/BMP/TGA/GIF/PSD/HDR/PNM into a texture.")
         .def(
             "create_buffer",
-            [](pvk::Renderer& r, std::size_t size) {
+            [](pvk::Renderer& r, std::size_t size, pvk::MemoryUsage memory) {
                 auto& rm = r.resources();
-                return new PyBuffer{rm, rm->create_buffer(size)};
+                return new PyBuffer{rm, rm->create_buffer(size, memory)};
             },
-            "size"_a, nb::rv_policy::take_ownership, "Create a host-mapped GPU storage buffer.")
+            "size"_a, "memory"_a = pvk::MemoryUsage::Shared, nb::rv_policy::take_ownership,
+            "Create a GPU storage buffer. memory: BufferMemory.SHARED (default, host-cached), "
+            "DYNAMIC (CPU-written, fast GPU reads) or GPU (device-local, fastest for the GPU).")
         // ---- shaders and pipelines
         .def(
             "load_shader",

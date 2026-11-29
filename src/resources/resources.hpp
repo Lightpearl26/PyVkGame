@@ -103,11 +103,22 @@ public:
     static constexpr std::uint32_t kMissingTexture = 1;  ///< 8×8 magenta/black checker.
 
     // ---- buffers --------------------------------------------------------------
-    /// Storage buffer with a device address, host-mapped (MemoryUsage::Shared by default).
+    /// Storage buffer with a device address. Shared and Dynamic buffers are host-mapped;
+    /// GpuOnly buffers live in device-local memory, start zeroed, and are written through
+    /// staging copies recorded at the start of the next frame.
     Handle create_buffer(VkDeviceSize size, MemoryUsage memory = MemoryUsage::Shared);
     void destroy_buffer(Handle buffer);
     [[nodiscard]] const GpuBuffer* buffer(Handle buffer) const noexcept;
     [[nodiscard]] std::size_t buffer_count() const noexcept { return buffers_.live_count(); }
+    /// Copy bytes into a buffer: directly when it is mapped, else through a staging copy
+    /// that runs before the next frame's commands.
+    void write_buffer(Handle buffer, const void* data, VkDeviceSize size, VkDeviceSize offset);
+    /// Copy bytes out. Mapped buffers are read directly (wait for the GPU first to see its
+    /// latest writes); GpuOnly buffers wait for the GPU, apply pending writes and copy
+    /// through a readback buffer.
+    void read_buffer(Handle buffer, void* out, VkDeviceSize size, VkDeviceSize offset);
+    /// Textures released whose bindless slot still waits for the GPU.
+    [[nodiscard]] std::size_t retired_textures() const noexcept { return retired_textures_; }
 
     // ---- pipelines ----------------------------------------------------------------
     Handle create_graphics_pipeline(const GraphicsPipelineDesc& desc, const std::string& name);
@@ -127,7 +138,9 @@ public:
     // ---- frame integration -------------------------------------------------------
     /// Record pending uploads into `cmd`; staging memory is freed after `submit_value`.
     void record_uploads(VkCommandBuffer cmd, std::uint64_t submit_value);
-    [[nodiscard]] std::size_t pending_uploads() const noexcept { return uploads_.size(); }
+    [[nodiscard]] std::size_t pending_uploads() const noexcept {
+        return uploads_.size() + buffer_uploads_.size();
+    }
 
     [[nodiscard]] VkDescriptorSetLayout set_layout() const noexcept { return set_layout_; }
     [[nodiscard]] VkDescriptorSet descriptor_set() const noexcept { return set_; }
@@ -147,9 +160,22 @@ private:
         VkOffset2D offset{0, 0};
         VkExtent2D extent{0, 0};  ///< {0,0} → whole texture
     };
+    struct BufferUpload {
+        Handle buffer;
+        GpuBuffer staging;  ///< Empty → fill the range with zeros.
+        VkDeviceSize offset = 0;
+        VkDeviceSize size = 0;
+    };
     Handle create_texture_impl(std::uint32_t width, std::uint32_t height, TextureFormat format,
                                const std::uint8_t* pixels, std::size_t row_stride,
                                bool render_target, bool storage);
+    /// Make room in the texture table: free slots the GPU is done with, waiting for it if
+    /// released textures still hold slots. Throws when the table is really full.
+    void reserve_texture_slot();
+    /// Record pending buffer writes (with barriers on both sides). Staging buffers are
+    /// freed after `submit_value`, or right away when `submit_value` is 0 (the caller waits).
+    void record_buffer_uploads(VkCommandBuffer cmd, std::uint64_t submit_value,
+                               std::vector<GpuBuffer>* staging_out);
 
     void create_samplers();
     void create_pipeline_cache();
@@ -174,6 +200,8 @@ private:
     SlotTable<Texture> textures_;
     SlotTable<GpuBuffer> buffers_;
     std::vector<Upload> uploads_;
+    std::vector<BufferUpload> buffer_uploads_;
+    std::size_t retired_textures_ = 0;
 };
 
 }  // namespace pvk

@@ -20,7 +20,10 @@ enum class MemoryUsage : std::uint8_t {
     GpuOnly,   ///< Device-local, not mappable.
     Upload,    ///< Host-visible, written sequentially by the CPU (staging, per-frame data).
     Readback,  ///< Host-visible and cached, read by the CPU.
-    Shared,    ///< Host-visible, preferably device-local (small buffers both sides touch).
+    Shared,    ///< Host-visible and cached (CPU reads are fast); usually system RAM, so
+               ///< the GPU reaches it over PCIe.
+    Dynamic,   ///< Host-visible, written sequentially by the CPU, preferably device-local
+               ///< (resizable BAR): fast GPU reads, slow CPU reads.
 };
 
 struct GpuBuffer {
@@ -29,6 +32,8 @@ struct GpuBuffer {
     void* mapped = nullptr;  ///< Persistently mapped pointer (host-visible usages only).
     VkDeviceSize size = 0;
     VkDeviceAddress address = 0;  ///< Valid when created with SHADER_DEVICE_ADDRESS usage.
+    MemoryUsage memory = MemoryUsage::GpuOnly;  ///< what it was created with
+    bool device_local = false;  ///< the allocation landed in device-local memory
 };
 
 struct GpuImage {
@@ -70,6 +75,8 @@ public:
     void mark_submitted() noexcept { ++submitted_; }
     [[nodiscard]] std::uint64_t submitted() const noexcept { return submitted_; }
     [[nodiscard]] std::uint64_t completed() const;
+    /// Block until the timeline reaches `value` (at most the submitted value).
+    void wait(std::uint64_t value) const;
     /// Safe value for retiring a resource that the current/previous frames may use.
     [[nodiscard]] std::uint64_t retire_value() const noexcept { return submitted_ + 1; }
 

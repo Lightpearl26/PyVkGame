@@ -105,12 +105,8 @@ void Font::init(int size) {
     line_height_ = std::ceil(face_->size->metrics.height / 64.0f);
     has_kerning_ = FT_HAS_KERNING(face_);
 
-    atlas_w_ = atlas_h_ = kInitialAtlas;
-    atlas_.assign(std::size_t(atlas_w_) * atlas_h_ * 4, 0);
-    for (std::size_t i = 0; i < atlas_.size(); i += 4) atlas_[i] = atlas_[i + 1] = atlas_[i + 2] = 255;
     try {
-        texture_ = resources_->create_texture(atlas_w_, atlas_h_, TextureFormat::Rgba8Unorm,
-                                              atlas_.data());
+        add_page();
     } catch (...) {
         FT_Done_Face(face_);
         release_freetype();
@@ -118,8 +114,33 @@ void Font::init(int size) {
     }
 }
 
+namespace {
+std::vector<std::uint8_t> blank_atlas(std::uint32_t w, std::uint32_t h) {
+    // White RGB with zero alpha: glyphs only write alpha.
+    std::vector<std::uint8_t> atlas(std::size_t(w) * h * 4, 0);
+    for (std::size_t i = 0; i < atlas.size(); i += 4) atlas[i] = atlas[i + 1] = atlas[i + 2] = 255;
+    return atlas;
+}
+}  // namespace
+
+void Font::add_page() {
+    if (pages_.size() >= kMaxPages)
+        throw Error("Font atlas is full (" + family() + ", " + std::to_string(kMaxPages) +
+                    " pages of " + std::to_string(kMaxAtlas) + "x" + std::to_string(kMaxAtlas) + ")");
+    if (!pages_.empty()) pages_.back().sealed = true;
+    Page page;
+    page.w = page.h = kInitialAtlas;
+    page.atlas = blank_atlas(page.w, page.h);
+    page.texture =
+        resources_->create_texture(page.w, page.h, TextureFormat::Rgba8Unorm, page.atlas.data());
+    pages_.push_back(std::move(page));
+    // Earlier pages are complete: upload what's left, then free their CPU copies.
+    flush();
+}
+
 Font::~Font() {
-    if (resources_) resources_->destroy_texture(texture_);
+    if (resources_)
+        for (const Page& page : pages_) resources_->destroy_texture(page.texture);
     if (face_ != nullptr) {
         FT_Done_Face(face_);
         release_freetype();
@@ -132,53 +153,53 @@ std::string Font::family() const {
     return name;
 }
 
-void Font::mark_dirty(std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h) {
-    if (!dirty_) {
-        dirty_x0_ = x; dirty_y0_ = y; dirty_x1_ = x + w; dirty_y1_ = y + h;
-        dirty_ = true;
+void Font::mark_dirty(Page& page, std::uint32_t x, std::uint32_t y, std::uint32_t w,
+                      std::uint32_t h) {
+    if (!page.dirty) {
+        page.dirty_x0 = x; page.dirty_y0 = y; page.dirty_x1 = x + w; page.dirty_y1 = y + h;
+        page.dirty = true;
     } else {
-        dirty_x0_ = std::min(dirty_x0_, x);
-        dirty_y0_ = std::min(dirty_y0_, y);
-        dirty_x1_ = std::max(dirty_x1_, x + w);
-        dirty_y1_ = std::max(dirty_y1_, y + h);
+        page.dirty_x0 = std::min(page.dirty_x0, x);
+        page.dirty_y0 = std::min(page.dirty_y0, y);
+        page.dirty_x1 = std::max(page.dirty_x1, x + w);
+        page.dirty_y1 = std::max(page.dirty_y1, y + h);
     }
 }
 
-bool Font::allocate(std::uint32_t w, std::uint32_t h, std::uint32_t& x, std::uint32_t& y) {
+bool Font::allocate(Page& page, std::uint32_t w, std::uint32_t h, std::uint32_t& x,
+                    std::uint32_t& y) {
     const std::uint32_t pw = w + kPadding, ph = h + kPadding;
-    if (shelf_x_ + pw > atlas_w_) {  // next shelf
-        shelf_y_ += shelf_h_;
-        shelf_x_ = 0;
-        shelf_h_ = 0;
+    if (page.shelf_x + pw > page.w) {  // next shelf
+        page.shelf_y += page.shelf_h;
+        page.shelf_x = 0;
+        page.shelf_h = 0;
     }
-    if (shelf_y_ + ph > atlas_h_ || pw > atlas_w_) return false;
-    x = shelf_x_;
-    y = shelf_y_;
-    shelf_x_ += pw;
-    shelf_h_ = std::max(shelf_h_, ph);
+    if (page.shelf_y + ph > page.h || pw > page.w) return false;
+    x = page.shelf_x;
+    y = page.shelf_y;
+    page.shelf_x += pw;
+    page.shelf_h = std::max(page.shelf_h, ph);
     return true;
 }
 
-void Font::grow_atlas() {
-    if (atlas_w_ >= kMaxAtlas) throw Error("Font atlas is full (" + family() + ")");
-    const std::uint32_t new_w = atlas_w_ * 2, new_h = atlas_h_ * 2;
-    std::vector<std::uint8_t> bigger(std::size_t(new_w) * new_h * 4, 0);
-    for (std::size_t i = 0; i < bigger.size(); i += 4) bigger[i] = bigger[i + 1] = bigger[i + 2] = 255;
-    for (std::uint32_t row = 0; row < atlas_h_; ++row) {
-        std::memcpy(&bigger[std::size_t(row) * new_w * 4], &atlas_[std::size_t(row) * atlas_w_ * 4],
-                    std::size_t(atlas_w_) * 4);
+void Font::grow_page(Page& page) {
+    const std::uint32_t new_w = page.w * 2, new_h = page.h * 2;
+    std::vector<std::uint8_t> bigger = blank_atlas(new_w, new_h);
+    for (std::uint32_t row = 0; row < page.h; ++row) {
+        std::memcpy(&bigger[std::size_t(row) * new_w * 4], &page.atlas[std::size_t(row) * page.w * 4],
+                    std::size_t(page.w) * 4);
     }
-    const Handle old = texture_;
-    texture_ = resources_->create_texture(new_w, new_h, TextureFormat::Rgba8Unorm, bigger.data());
+    const Handle old = page.texture;
+    page.texture = resources_->create_texture(new_w, new_h, TextureFormat::Rgba8Unorm, bigger.data());
     resources_->destroy_texture(old);
-    atlas_ = std::move(bigger);
+    page.atlas = std::move(bigger);
     // The existing shelves stay valid; continue packing below them.
-    shelf_y_ += shelf_h_;
-    shelf_x_ = 0;
-    shelf_h_ = 0;
-    atlas_w_ = new_w;
-    atlas_h_ = new_h;
-    dirty_ = false;  // the new texture was created with the full CPU copy
+    page.shelf_y += page.shelf_h;
+    page.shelf_x = 0;
+    page.shelf_h = 0;
+    page.w = new_w;
+    page.h = new_h;
+    page.dirty = false;  // the new texture was created with the full CPU copy
 }
 
 const Font::Glyph& Font::glyph(char32_t cp) {
@@ -197,13 +218,28 @@ const Font::Glyph& Font::glyph(char32_t cp) {
     g.bearing_y = static_cast<float>(slot->bitmap_top);
     g.advance = slot->advance.x / 64.0f;
     if (g.w > 0 && g.h > 0) {
-        while (!allocate(g.w, g.h, g.x, g.y)) grow_atlas();
+        if (g.w + kPadding > kMaxAtlas || g.h + kPadding > kMaxAtlas)
+            throw Error("Glyph is larger than a font atlas page (" + family() + ")");
+        // Glyph bitmaps are copied out of FreeType's slot before add_page() could run
+        // anything else on the face.
+        const std::uint32_t pitch = static_cast<std::uint32_t>(std::abs(bm.pitch));
+        std::vector<std::uint8_t> bitmap(std::size_t(pitch) * g.h);
+        for (std::uint32_t row = 0; row < g.h; ++row)
+            std::memcpy(&bitmap[std::size_t(row) * pitch], bm.buffer + std::ptrdiff_t(row) * bm.pitch, g.w);
+        for (;;) {
+            Page& page = pages_.back();
+            if (allocate(page, g.w, g.h, g.x, g.y)) break;
+            if (page.w < kMaxAtlas) grow_page(page);
+            else add_page();
+        }
+        g.page = static_cast<std::uint32_t>(pages_.size() - 1);
+        Page& page = pages_.back();
         for (std::uint32_t row = 0; row < g.h; ++row) {
-            const std::uint8_t* src = bm.buffer + std::ptrdiff_t(row) * bm.pitch;
-            std::uint8_t* dst = &atlas_[(std::size_t(g.y + row) * atlas_w_ + g.x) * 4];
+            const std::uint8_t* src = &bitmap[std::size_t(row) * pitch];
+            std::uint8_t* dst = &page.atlas[(std::size_t(g.y + row) * page.w + g.x) * 4];
             for (std::uint32_t col = 0; col < g.w; ++col) dst[col * 4 + 3] = src[col];
         }
-        mark_dirty(g.x, g.y, g.w, g.h);
+        mark_dirty(page, g.x, g.y, g.w, g.h);
     }
     return glyphs_.emplace(cp, g).first->second;
 }
@@ -311,18 +347,20 @@ TextLayout Font::layout(std::u32string_view text, const TextOptions& options) {
                 p.v0 = float(g.y);
                 p.u1 = float(g.x + g.w);
                 p.v1 = float(g.y + g.h);
+                p.page = g.page;
                 out.glyphs.push_back(p);
             }
             x += g.advance;
             prev = g.index;
         }
     }
-    // Normalise once at the end: the atlas may have grown while rasterising.
+    // Normalise once at the end: a page may have grown while rasterising.
     for (PlacedGlyph& p : out.glyphs) {
-        p.u0 /= float(atlas_w_);
-        p.u1 /= float(atlas_w_);
-        p.v0 /= float(atlas_h_);
-        p.v1 /= float(atlas_h_);
+        const Page& page = pages_[p.page];
+        p.u0 /= float(page.w);
+        p.u1 /= float(page.w);
+        p.v0 /= float(page.h);
+        p.v1 /= float(page.h);
     }
     out.lines = lines.size();
     out.height = lines.empty() ? 0.0f : float(lines.size() - 1) * step + line_height_;
@@ -334,12 +372,20 @@ void Font::preload(std::u32string_view text) {
 }
 
 void Font::flush() {
-    if (!dirty_) return;
-    const std::uint32_t w = dirty_x1_ - dirty_x0_, h = dirty_y1_ - dirty_y0_;
-    resources_->update_texture_region(texture_, dirty_x0_, dirty_y0_, w, h,
-                                      &atlas_[(std::size_t(dirty_y0_) * atlas_w_ + dirty_x0_) * 4],
-                                      std::size_t(atlas_w_) * 4);
-    dirty_ = false;
+    for (Page& page : pages_) {
+        if (page.dirty) {
+            const std::uint32_t w = page.dirty_x1 - page.dirty_x0, h = page.dirty_y1 - page.dirty_y0;
+            resources_->update_texture_region(
+                page.texture, page.dirty_x0, page.dirty_y0, w, h,
+                &page.atlas[(std::size_t(page.dirty_y0) * page.w + page.dirty_x0) * 4],
+                std::size_t(page.w) * 4);
+            page.dirty = false;
+        }
+        if (page.sealed && !page.atlas.empty()) {  // full and uploaded: free the CPU copy
+            page.atlas.clear();
+            page.atlas.shrink_to_fit();
+        }
+    }
 }
 
 }  // namespace pvk

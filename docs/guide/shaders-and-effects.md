@@ -116,11 +116,24 @@ clip-space positions; to match sprites, convert logical pixels with
 ## Buffers
 
 ```python
-buffer = renderer.create_buffer(1024 * 32)     # bytes, host-mapped
+buffer = renderer.create_buffer(1024 * 32)     # bytes; SHARED memory by default
 buffer.write(numpy_array.tobytes())            # or any buffer-protocol object
 buffer.write(data, offset=256)
 renderer.wait_idle(); data = buffer.read()     # read GPU results back
+
+lights = renderer.create_buffer(4096, memory=pv.BufferMemory.DYNAMIC)   # CPU writes each frame
+particles = renderer.create_buffer(1 << 24, memory=pv.BufferMemory.GPU)  # only the GPU touches it
 ```
+
+Pick the memory by who touches the data. `SHARED` is cached host memory: the CPU reads and
+writes it fast, but it usually sits in system RAM and the GPU reaches it over PCIe, which is
+very slow for shaders that read or write a lot (a compute shader ran 180× slower on it than
+on video memory in the Overload stress test). `DYNAMIC` is meant for data the CPU rewrites
+every frame and the GPU reads (lights, instance data): it lands in video memory when the GPU
+has resizable BAR. `GPU` is video memory the CPU can't map: `write()` goes through a staging
+copy that runs before the next frame's commands, `read()` waits for the GPU, and the buffer
+starts zeroed. Use it for anything the GPU keeps rewriting (particles, simulations, sprites
+built by a compute shader) and for static data uploaded once.
 
 ```glsl
 #extension GL_EXT_buffer_reference : require
@@ -130,12 +143,14 @@ layout(push_constant) uniform P { Lights lights; uint count; } pc;
 ... pc.lights.l[i].color ...
 ```
 
-Buffers are visible to the CPU and the GPU at the same time. Two frames are in flight: while
-the CPU prepares frame N+1, the GPU may still read frame N's data. So:
+Mapped buffers (`SHARED`, `DYNAMIC`) are visible to the CPU and the GPU at the same time. Two
+frames are in flight: while the CPU prepares frame N+1, the GPU may still read frame N's
+data. So:
 
 - data written **every frame** by the CPU needs **one buffer per frame in flight**:
   `buffers[renderer.frame_count % 2]`;
-- data written **once** (initial state) and then only by the GPU needs one buffer;
+- data written **once** (initial state) and then only by the GPU needs one buffer, best in
+  `GPU` memory;
 - `numpy` structured dtypes with `std430` layouts (vec4-aligned fields) make the packing easy.
 
 ## Compute

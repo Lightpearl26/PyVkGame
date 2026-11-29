@@ -80,7 +80,7 @@ directly when you want your own loop.
 
 Demos (each accepts `--frames N` to quit automatically):
 
-- `python examples/overload/main.py`: **Overload**, a neon bullet-hell built as a stress test. Endless waves load every system at once: numpy-simulated bullets (two sprites each), GPU particles moved by a compute shader, lights with ray-traced shadows cast by every enemy and rock (the ray scene is rebuilt every frame), a trail feedback loop between two render targets, damage numbers and a post chain. Page Up/Down raise the overdrive (a load multiplier), F3 shows the timings. `--stress [DIM ...]` turns it into a benchmark: the game plays itself, a ladder raises one load at a time (`sprites`, `raw_sprites`, `particles`, `draw_calls`, `text`, `lights`, `occluders`, `targets`, `effects`, `churn`) until the frame rate drops under `--threshold` (60 FPS), capacity probes (`textures`, `glyphs`, `buffer`) look for the hard limits, and a report lands in `reports/overload/<date>/` (Markdown and JSON). See [Stress test results](#stress-test-results-overload).
+- `python examples/overload/main.py`: **Overload**, a neon bullet-hell built as a stress test. Endless waves load every system at once: numpy-simulated bullets (two sprites each), GPU particles moved by a compute shader, lights with ray-traced shadows cast by every enemy and rock (the ray scene is rebuilt every frame), a trail feedback loop between two render targets, damage numbers and a post chain. Page Up/Down raise the overdrive (a load multiplier), F3 shows the timings. `--stress [DIM ...]` turns it into a benchmark: the game plays itself, a ladder raises one load at a time (`sprites`, `raw_sprites`, `buffer_sprites`, `particles`, `draw_calls`, `text`, `lights`, `occluders`, `targets`, `effects`, `churn`) until the frame rate drops under `--threshold` (60 FPS), capacity probes (`textures`, `glyphs`, `buffer`) look for the hard limits, and a report lands in `reports/overload/<date>/` (Markdown and JSON). `--particle-memory shared` puts the particles back in `SHARED` memory to compare. See [Stress test results](#stress-test-results-overload).
 
 - `python examples/lights2d.py`: 2D lights with soft ray-traced shadows in a small dungeon; the mouse carries a light (needs ray queries).
 - `python examples/effects.py`: a compute-shader game of life drawn under moving sprites, then colour grading and a CRT effect. Shaders hot-reload: edit `examples/shaders/*.frag` or `life.comp` while it runs.
@@ -197,11 +197,17 @@ layer["uv"] = tiles.uvs(tile_ids) # (n, 4)
 renderer.draw_sprites(layer)
 ```
 
-**How it is drawn.** Each sprite is a 64-byte record copied into a per-frame GPU buffer.
+**How it is drawn.** Each sprite is a 64-byte record written straight into a per-frame,
+host-mapped GPU buffer (one copy, none at submit time).
 The vertex shader builds the quad from it (`gl_InstanceIndex`), and every texture comes
 from the bindless table. Consecutive sprites with the same camera and blend mode become a
 **single instanced draw call**, whatever their textures. The 1080p bench (6,200 sprites)
 runs in 2 draw calls and 0.3–0.5 ms of Python per frame.
+
+**Sprites that stay on the GPU.** `draw_sprites(buffer, count=None, first=0)` draws
+`SPRITE_DTYPE` records straight from a `Buffer`, with no copy at all: upload static scenery
+once into a `BufferMemory.GPU` buffer, or let a compute shader write the sprites (GPU
+bullets, particles as sprites). 8 million static sprites draw at over 100 FPS this way.
 
 **Shapes.** `draw_rect(x, y, w, h, color, thickness=0)`, `draw_line(x1, y1, x2, y2, color,
 thickness)`, `draw_circle(cx, cy, r, color, thickness=0)` and `draw_ellipse(...)`.
@@ -221,9 +227,11 @@ w, h = renderer.draw_text(font, "Héritage d'Alkya", x, y, color="#f5f0e6",
 font.measure(text, max_width), font.wrap(text, max_width), font.preload(chars)
 ```
 
-Glyphs are rasterised by FreeType the first time they are used and packed into a glyph
-atlas texture, which grows up to 4096². They include accents and any Unicode in the
-font, with kerning. Text is drawn as sprites, so it batches with everything else.
+Glyphs are rasterised by FreeType the first time they are used and packed into glyph
+atlas pages. A page grows up to 4096², then a new page starts (`font.page_count`), so
+large alphabets fit: all 20,992 CJK ideographs at 64 px take 8 pages. They include accents
+and any Unicode in the font, with kerning. Text is drawn as sprites (every page is a
+bindless texture), so it batches with everything else.
 
 **Render targets.**
 
@@ -272,7 +280,10 @@ if (pvk_visible_2d(pc.scene, pixel, pc.light)) colour += light_colour;
 - **Scenes.** `create_ray_scene(max_instances)` makes a top-level structure.
   `scene.set_instances([...])` takes geometries, or tuples `(geometry, transform,
   custom_index, mask)`, where the transform is `(x, y)`, `(x, y, z)` or a 3×4 matrix
-  (`raytracing.translation`).
+  (`raytracing.translation`). For many moving instances, `scene.set_instances_array(
+  geometries, transforms, geometry_index=None, custom_index=None, mask=None)` takes numpy
+  arrays instead (`(n, 2)`, `(n, 3)` or `(n, 3, 4)` transforms): 65,536 instances in
+  ~1.2 ms, against ~100 ms through tuples.
 - **Builds.** Geometries and changed scenes are built at the start of the next frame's
   command buffer, before any draw or dispatch, so every command of a frame sees the
   instances set last.
@@ -466,10 +477,14 @@ default), interleaved with sprites in submission order.
   (storage textures, same index). Each draw gets up to
   128 bytes of push constants. Other descriptor sets and vertex attributes are rejected with
   a clear message: fetch data with `gl_VertexIndex` and buffer references instead.
-- **Buffers through device addresses.** `renderer.create_buffer(size)` gives a host-mapped
+- **Buffers through device addresses.** `renderer.create_buffer(size, memory=...)` gives a
   storage buffer. Put a `buffer_reference` in your push constants and pass the `Buffer`:
-  it packs as its GPU address. Compute shaders write into it (`renderer.dispatch`), and
-  `buffer.read()` after `renderer.wait_idle()` returns the bytes.
+  it packs as its GPU address. Compute shaders write into it (`renderer.dispatch`).
+  `memory` says where it lives: `BufferMemory.SHARED` (default: cached host memory, fast for
+  the CPU, slow for the GPU), `DYNAMIC` (written by the CPU every frame, fast GPU reads
+  thanks to resizable BAR) or `GPU` (video memory: `write()` is staged before the next
+  frame, `read()` waits for the GPU, starts zeroed). A compute shader moving 4 million
+  particles runs at 2.3 GB/s on `SHARED` and 362 GB/s on `GPU` or `DYNAMIC` (RTX 5060 Ti).
 - **Shaders.** GLSL (`.vert`, `.frag`, `.comp`) is compiled by the built-in glslang, with
   `#include` (relative to the file, plus the built-in `pyvkgame.glsl`) and `defines={...}`.
   Precompiled `.spv` files load directly. Compiled SPIR-V is cached on disk, keyed by the
@@ -493,14 +508,14 @@ default), interleaved with sprites in submission order.
 | `Window(title, width, height, mode, resizable, visible, decorated)` | `poll_events()`, `should_close`, `close()`, `size`, `framebuffer_size`, `content_scale`, `minimized`, `mode` (rw), `title` (rw), `show()`, `hide()`, `is_key_down(key)` |
 | `WindowMode` | `WINDOWED`, `BORDERLESS` (desktop resolution, no mode change), `FULLSCREEN` (exclusive) |
 | `Renderer(window, vsync, validation, device, app_name, cache_dir, logical_size, scale_mode, scale_filter, hot_reload, streamline, reflex_mode)` | `begin_frame()`, `end_frame()`, `clear_color` (rw), `vsync` (rw), `swapchain_size`, `present_mode`, `swapchain_image_count`, `frame_count`, `swapchain_rebuilds`, `device`, `validation_enabled`, `validation_errors`, `validation_warnings`, `close()`, context manager |
-| `Renderer` (M2) | `create_texture(pixels \| width, height, srgb)`, `load_texture(path, srgb)`, `create_buffer(size)`, `load_shader(path, stage, defines)`, `compile_shader(source, stage, name, defines)`, `create_pipeline(fragment, vertex, blend, topology, name)`, `create_compute_pipeline(shader)`, `draw(pipeline, vertex_count, instance_count, first_vertex, push)`, `dispatch(pipeline, x, y, z, push)`, `end_frame(capture)`, `wait_idle()`, `texture_count`, `buffer_count`, `pipeline_count`, `max_textures`, `pending_deletions`, `shader_cache_hits`, `shader_compilations`, `cache_dir` |
-| `Renderer` (M3) | `draw_sprite(texture \| region, x, y, width, height, *, src, color, rotation, origin, flip_x, flip_y, filter, wrap)`, `draw_sprites(array)`, `draw_rect`, `draw_line`, `draw_circle`, `draw_ellipse`, `load_font(path, size)`, `font_from_bytes(data, size)`, `draw_text(font, text, x, y, color, max_width, align, line_spacing)`, `create_render_target(w, h)`, `set_target(target \| None)`, `clear(color)`, `camera`, `sprite_blend`, `logical_size`, `scale_mode`, `scale_filter`, `letterbox_color`, `viewport`, `window_to_logical(x, y)`, `frame_stats` |
+| `Renderer` (M2) | `create_texture(pixels \| width, height, srgb)`, `load_texture(path, srgb)`, `create_buffer(size, memory)`, `load_shader(path, stage, defines)`, `compile_shader(source, stage, name, defines)`, `create_pipeline(fragment, vertex, blend, topology, name)`, `create_compute_pipeline(shader)`, `draw(pipeline, vertex_count, instance_count, first_vertex, push)`, `dispatch(pipeline, x, y, z, push)`, `end_frame(capture)`, `wait_idle()`, `texture_count`, `buffer_count`, `pipeline_count`, `max_textures`, `pending_deletions`, `shader_cache_hits`, `shader_compilations`, `cache_dir` |
+| `Renderer` (M3) | `draw_sprite(texture \| region, x, y, width, height, *, src, color, rotation, origin, flip_x, flip_y, filter, wrap)`, `draw_sprites(array \| buffer, count, first)`, `draw_rect`, `draw_line`, `draw_circle`, `draw_ellipse`, `load_font(path, size)`, `font_from_bytes(data, size)`, `draw_text(font, text, x, y, color, max_width, align, line_spacing)`, `create_render_target(w, h)`, `set_target(target \| None)`, `clear(color)`, `camera`, `sprite_blend`, `logical_size`, `scale_mode`, `scale_filter`, `letterbox_color`, `viewport`, `window_to_logical(x, y)`, `frame_stats` |
 | `Texture` | `width`, `height`, `size`, `index`, `srgb`, `valid`, `update(pixels)`, `release()` |
-| `Font` | `size`, `line_height`, `ascender`, `descender`, `family`, `glyph_count`, `atlas_size`, `measure(text, max_width, line_spacing)`, `wrap(text, max_width)`, `preload(text)`, `release()` |
+| `Font` | `size`, `line_height`, `ascender`, `descender`, `family`, `glyph_count`, `atlas_size`, `page_count`, `measure(text, max_width, line_spacing)`, `wrap(text, max_width)`, `preload(text)`, `release()` |
 | `Camera(x, y, zoom, rotation)` | 2D camera for sprites |
 | `Atlas`, `Region` | `Atlas.grid(texture, tile_w, tile_h, margin, spacing)`, `Atlas(texture, {name: rect})`, `atlas[i]`, `atlas["name"]`, `atlas.uvs(indices)`, `region.rect`, `region.uv` |
 | `SPRITE_DTYPE`, `sprite_array(n, texture, color, filter, wrap)`, `pack_color(c)`, `sprite_sampler(filter, wrap, shape)` | numpy batches for `draw_sprites` |
-| `Buffer` | `size`, `address`, `write(data, offset)`, `read(size, offset)`, `release()` |
+| `Buffer`, `BufferMemory` | `size`, `address`, `memory`, `mapped`, `device_local`, `write(data, offset)`, `read(size, offset)`, `release()`; `BufferMemory.SHARED`, `DYNAMIC`, `GPU` |
 | `Shader` | `name`, `stage`, `from_cache`, `push_constants`, `push_constant_size`, `bindings`, `workgroup_size`, `spirv` |
 | `Pipeline` | `name`, `compute`, `push_constants`, `push_constant_size`, `workgroup_size`, `pack(values)`, `release()` |
 | `Renderer` (M5) | `load_effect(fragment, blend, filter, name)`, `apply(effect, source, params)`, `post_effects`, `create_storage_texture(w, h, format)`, `storage_textures_supported`, `dispatch_for(pipeline, w, h, d, push)`, `reload_shaders()`, `hot_reload`, `shader_errors`, `register_compiler(ext, fn)`, `unregister_compiler`, `compiler_extensions`, `debug_group(name)`, `time` |
@@ -509,7 +524,7 @@ default), interleaved with sprites in submission order.
 | `pyvkgame.streamline` | `available`, `is_available()`, `info()`, `RUNTIME_DIR`, `ReflexMode`, `DlssQuality`, `dlss_scale_factor(quality)`, `dlss_quality_for_ratio(ratio)` |
 | `App` (M6) | `streamline`, `reflex_mode` options; the loop calls `begin_simulation()` |
 | `RayGeometry` | `triangle_count`, `alive`, `release()` |
-| `RayScene` | `set_instances(instances)`, `instance_count`, `max_instances`, `address`, `release()` |
+| `RayScene` | `set_instances(instances)`, `set_instances_array(geometries, transforms, geometry_index, custom_index, mask)`, `instance_count`, `max_instances`, `address`, `release()` |
 | `pyvkgame.raytracing` | `wall_segments(segments, depth)`, `wall_boxes(rects, depth)`, `translation(x, y, z)` |
 | `Effect` | `effect[name] = value`, `params`, `filter`, `pipeline`, `push_constants` |
 | `Texture` (M5) | `format`, `render_target`, `storage` |
@@ -627,8 +642,8 @@ Native core modules:
 | `shader/*` | Compiler interface, glslang plugin (includes, defines, dependency tracking), external compiler registry, SPIR-V disk cache, SPIRV-Reflect reflection, layout checks |
 | `pipeline/pipeline` | Graphics (dynamic rendering, blend modes) and compute pipeline builder |
 | `render2d/scaling` | Logical size → window viewport (fit / integer / stretch), coordinate mapping |
-| `render2d/sprite_batch` | 64-byte sprite records, per-frame instance buffers |
-| `render2d/font` | FreeType faces, on-demand glyph atlas, kerning, wrapping, alignment |
+| `render2d/sprite_batch` | 64-byte sprite records, per-frame host-mapped instance buffers written in place |
+| `render2d/font` | FreeType faces, on-demand glyph atlas pages, kerning, wrapping, alignment |
 | `streamline/streamline` | Optional NVIDIA Streamline bridge (stub without the SDK): runtime lookup and DLL version checks, `slInit` and the interposer's `vkGetInstanceProcAddr`, Reflex options/sleep/markers/reports, DLSS options, tagging and evaluation |
 | `raytracing/ray_tracing` | Bottom-level (triangles) and top-level (instances) acceleration structures, per-frame instance uploads, shared scratch buffer, builds recorded before the frame's passes |
 | `frame/renderer` | Frames in flight (2). Each frame records uploads and acceleration structure builds, then every command in submission order: passes per target (sprite runs, custom draws, effects) and compute dispatches, with automatic barriers. Then the post-effect chain, DLSS (motion vectors + evaluation) when the scale mode asks for it, the present pass that scales the result into the window, and optional capture. Reflex latency markers surround the loop. Also swapchain rebuilds, reloadable pipeline recipes and debug labels. |
@@ -654,34 +669,52 @@ compiled to SPIR-V at build time and embedded, along with `shaders/include/pyvkg
 `python examples/overload/main.py --stress` on Windows 11, RTX 5060 Ti (driver 610.88), Python
 3.13, Release build, 1920×1080 canvas, MAILBOX, 60 FPS threshold, 120 measured frames per
 level. "Highest level" is the last one at 60 FPS or more, with the game itself running
-underneath (wave 3, ~20 enemies, lighting, trails, post chain).
+underneath (wave 3, ~20 enemies, lighting, trails, post chain). "Before" is the first
+campaign; "after" follows the fixes of the five limits it found (GPU-local buffers, in-place
+sprite writes and sprites from a `Buffer`, `set_instances_array`, multi-page glyph atlas,
+texture slot reclaim).
 
-| Load | Highest level ≥ 60 FPS | What limits it |
-|------|------------------------|----------------|
-| Bullets simulated in numpy (2 sprites each) | 100,000 (69 FPS) | Python/numpy game logic (13 ms); engine submit only 1.5 ms |
-| Static sprite array (`draw_sprites`) | 1,000,000 (66 FPS) | Two CPU copies of 64 B per sprite: `draw_sprites` (9.4 ms) then the upload in `end_frame` (5.7 ms). The GPU is idle. |
-| GPU particles (compute + instanced draw) | 250,000 (123 FPS); 500,000 gives 67 FPS | GPU memory bandwidth: `create_buffer` memory lives in system RAM (see below) |
-| Draw calls (blend mode switches) | 16,384 (77 FPS) | ~0.3 µs of recording plus ~0.45 µs of Python per draw |
-| `draw_text` calls | 10,000 (97 FPS) | Python call overhead, ~1 µs per call |
-| Lights with a ray-query shadow test per pixel | 1,024 (120 FPS) | GPU (the example shader loops over every light, with no culling) |
-| Ray-scene instances rebuilt each frame | 4,096 (125 FPS) | `RayScene.set_instances` converts Python tuples: 1.3 µs per instance; the TLAS build itself takes ~3 ms for 65,536 |
-| Fullscreen render-target passes | 512 (62 FPS) | GPU, ~26 µs per 1080p blur pass |
-| Post effects | 512 (100 FPS) | GPU, ~15 µs per pass |
-| Textures created + released per frame | 2,048 (112 FPS) | Python, ~3.7 µs per create/draw/release |
+| Load | Before | After | What limits it now |
+|------|--------|-------|--------------------|
+| Bullets simulated in numpy (2 sprites each) | 100,000 (69 FPS) | 100,000 (72 FPS) | The game's numpy logic (13 ms); engine submit 0.5 ms (was 1.5) |
+| Sprite array from numpy (`draw_sprites`) | 1,000,000 (66 FPS) | 2,000,000 (72 FPS) | The single copy into the mapped buffer (~7 ms per million) |
+| Static sprites in a GPU `Buffer` (`draw_sprites(buffer)`) | — | 8,000,000 (103 FPS) | GPU (vertex and raster work) |
+| GPU particles (compute + instanced draw) | 250,000 (123 FPS) | 16,000,000 (89 FPS) | GPU; the buffer sat in system RAM before (64× more particles now) |
+| Draw calls (blend mode switches) | 16,384 (77 FPS) | 16,384 (75 FPS) | ~0.3 µs of recording plus ~0.5 µs of Python per draw |
+| `draw_text` calls | 10,000 (97 FPS) | 10,000 (76 FPS) | Python call overhead, ~1.3 µs per call |
+| Lights with a ray-query shadow test per pixel | 1,024 (120 FPS) | 2,048 (65 FPS) | GPU (the example shader loops over every light, no culling); the light buffer is now `DYNAMIC` |
+| Ray-scene instances rebuilt each frame | 4,096 (125 FPS) | 65,536 (188 FPS) | Building the transforms in numpy and the TLAS upload |
+| Fullscreen render-target passes | 512 (62 FPS) | 512 (65 FPS) | GPU, ~25 µs per 1080p blur pass |
+| Post effects | 512 (100 FPS) | 512 (103 FPS) | GPU, ~15 µs per pass |
+| Textures created + released per frame | 2,048 (112 FPS) | 2,048 (101 FPS) | Python, ~4 µs per create/draw/release |
 
 Capacity probes:
 
-- **Bindless textures**: 16,384 live textures. All of them are drawn in a single sprite run (no extra draw call). Released slots come back after 3 frames.
-- **Glyph atlas**: 2,730 CJK glyphs at 64 px fill the 4096×4096 atlas, then `Font atlas is full`.
-- **Buffers**: a single 4 GiB `create_buffer` works (64 MiB to 4 GiB, read back correctly).
+- **Bindless textures**: 16,384 live textures, all drawn in a single sprite run. Released
+  slots come back after 3 frames; when the table is full, `create_texture` first waits for
+  the submitted frames instead of failing.
+- **Glyph atlas**: every CJK ideograph (20,992 glyphs at 64 px) fits in 8 pages of
+  4096²; preloading 400 glyphs takes ~17 ms. Before, the single page was full at 2,730.
+- **Buffers**: `SHARED` buffers up to 2 GiB and `GPU` buffers of 4 and 8 GiB work (written
+  at their end and read back). 4 GiB `SHARED` buffers are refused (see below).
+- **Bandwidth** (compute shader reading and writing 32 B per element, 4 million elements):
+  `SHARED` 2.3 GB/s, `DYNAMIC` 362 GB/s, `GPU` 362 GB/s, storage texture 411 GB/s.
 
 ## Known issues
 
-- **`create_buffer` memory is slow for the GPU.** Buffers use `MemoryUsage::Shared` (`HOST_ACCESS_RANDOM`), and VMA puts them in cached system RAM. A compute shader that reads and writes 32 B per element reaches 2.4 GB/s on an RTX 5060 Ti, against 420 GB/s for the same work on a storage texture: 180× slower. GPU particle systems, or anything the GPU keeps rewriting, should use storage textures until a device-local buffer option exists.
-- `draw_sprites` copies the array twice per frame (into the batch, then into the mapped buffer at `end_frame`), and there is no way to keep a static sprite array on the GPU. About 15 ms per million sprites.
-- `RayScene.set_instances` only takes Python objects (one tuple per instance, ~1.3 µs each). There is no numpy path for thousands of moving occluders.
-- A font atlas is a single 4096×4096 page with no eviction: a large CJK font at 64 px holds about 2,700 glyphs.
-- A released texture keeps its bindless slot until the GPU is done with it (2–3 frames). Heavy texture churn can raise `Too many textures (limit 16384)` while fewer textures are live.
+- **`SHARED` buffers are capped at 4 GiB − 64 MiB.** On Windows with the NVIDIA driver
+  610.88, a host-cached allocation of about 4 GiB or more, made after large textures were
+  freed, comes back with unmapped 64 MiB holes: the first write there is an access
+  violation, with no Vulkan error and nothing from the validation layer (found by the
+  Overload campaign). `create_buffer` refuses such `SHARED` buffers with a clear error;
+  `DYNAMIC` and `GPU` buffers of 4 GiB and more work.
+- `SHARED` (the default buffer memory) is slow for shaders that read or write a lot: use
+  `DYNAMIC` for per-frame CPU data and `GPU` for data the GPU keeps rewriting.
+- `draw_sprites(array)` still copies the array once per frame (~7 ms per million sprites);
+  keep large static sets in a `Buffer` and draw them with `draw_sprites(buffer)`.
+- `RayScene.set_instances([...])` costs ~1.3 µs per tuple; use `set_instances_array` for
+  thousands of instances.
+- A font holds at most 32 atlas pages of 4096² (no eviction).
 
 - GitHub Actions doesn't run at the moment (the account is locked for billing), so CI results are unavailable. Everything is tested locally.
 - Ray queries: triangle geometry only (no AABB/procedural primitives), scenes are fully rebuilt when their instances change (no refit), and scenes are reachable from GLSL only (`pyvkgame_rt.glsl`): Slang and HLSL have no tested way yet to turn a `uint64_t` address into an acceleration structure. Tested on an RTX 5060 Ti; GPUs without ray queries (llvmpipe in the Linux VM) skip those tests.

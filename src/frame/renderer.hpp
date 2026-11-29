@@ -113,6 +113,9 @@ public:
     /// Reserve `count` sprites on the current target with the current camera and blend mode.
     /// The returned pointer is valid until the next push_sprites/draw call.
     SpriteInstance* push_sprites(std::size_t count);
+    /// Draw `count` sprites read straight from a user buffer (SpriteInstance records from
+    /// index `first`): no per-frame copy. The buffer may be written by compute shaders.
+    void draw_sprite_buffer(Handle buffer, std::uint32_t first, std::uint32_t count);
     // ---- pipelines (reloadable) ------------------------------------------------------
     /// Graphics pipeline drawing into render targets. `vertex` null → fullscreen triangle.
     /// Pipelines built from shader files are rebuilt by reload_shaders() when a file changes.
@@ -245,6 +248,7 @@ private:
         std::array<std::uint8_t, 128> push{};
         std::uint32_t push_size = 0;
         std::uint32_t first_sprite = 0, sprite_count = 0;
+        VkDeviceAddress sprite_source = 0;  ///< Sprites: user buffer (0 = frame's buffer)
         BlendMode blend = BlendMode::Alpha;
         Camera camera;
         Color color;
@@ -304,7 +308,7 @@ private:
     std::array<Frame, kFramesInFlight> frames_{};
     std::vector<VkSemaphore> render_finished_;  // one per swapchain image
     std::vector<Command> commands_;
-    std::vector<SpriteInstance> sprites_;
+    std::size_t sprite_count_ = 0;  ///< sprites written into this frame's instance buffer
 
     // Built-in pipelines: sprites (one per blend mode) and the present pass.
     std::array<Handle, 5> sprite_pipelines_{};

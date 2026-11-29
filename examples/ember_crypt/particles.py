@@ -30,8 +30,9 @@ class Fireflies:
         particles["info"][:, :2] = home
         particles["info"][:, 2] = rng.uniform(0, 1, self.count)  # phase
         particles["info"][:, 3] = rng.uniform(2.0, 4.0, self.count)  # size
-        # Written once, before any frame uses it: from now on only the GPU touches it.
-        self.buffer = renderer.create_buffer(particles.nbytes)
+        # Written once, before any frame uses it: from now on only the GPU touches it, so
+        # it lives in video memory (BufferMemory.GPU; the write goes through a staging copy).
+        self.buffer = renderer.create_buffer(particles.nbytes, memory=pv.BufferMemory.GPU)
         self.buffer.write(particles.tobytes())
 
         self.move = renderer.create_compute_pipeline(SHADERS / "fireflies.comp")

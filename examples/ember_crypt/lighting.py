@@ -39,7 +39,9 @@ class Lighting:
         # One light buffer per frame in flight: the CPU never rewrites a buffer that the
         # GPU may still be reading for the previous frame.
         self.buffers = [
-            renderer.create_buffer(MAX_LIGHTS * LIGHT_DTYPE.itemsize)
+            renderer.create_buffer(
+                MAX_LIGHTS * LIGHT_DTYPE.itemsize, memory=pv.BufferMemory.DYNAMIC
+            )
             for _ in range(FRAMES_IN_FLIGHT)
         ]
         self.lights = np.zeros(MAX_LIGHTS, LIGHT_DTYPE)

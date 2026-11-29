@@ -212,23 +212,43 @@ void bind_resources(nb::module_& m) {
                    " index=" + std::to_string(i.index) + (i.format == pvk::TextureFormat::Rgba8Srgb ? " srgb" : " linear") + ">";
         });
 
+    nb::enum_<pvk::MemoryUsage>(m, "BufferMemory",
+                                "Where a Buffer lives (Renderer.create_buffer(size, memory)).")
+        .value("SHARED", pvk::MemoryUsage::Shared,
+               "Host-visible and cached: fast CPU reads and writes, but usually in system RAM, "
+               "so the GPU reaches it over PCIe. For small data both sides touch.")
+        .value("DYNAMIC", pvk::MemoryUsage::Dynamic,
+               "Written by the CPU (sequentially), read fast by the GPU: device-local when the "
+               "GPU has resizable BAR. CPU reads are slow. For per-frame data (lights, instances).")
+        .value("GPU", pvk::MemoryUsage::GpuOnly,
+               "Device-local, not mapped: the fastest for the GPU. Starts zeroed. write() is "
+               "staged and applied before the next frame's commands; read() waits for the GPU. "
+               "For data the GPU keeps rewriting (particles, simulations, GPU-built sprites).");
+
     nb::class_<PyBuffer>(m, "Buffer",
-                         "GPU storage buffer, mapped in host memory. Pass it to shaders through a "
-                         "buffer_reference push constant (its device address).")
+                         "GPU storage buffer. Pass it to shaders through a buffer_reference push "
+                         "constant (its device address).")
         .def_prop_ro("size", [](const PyBuffer& b) { return b.get().size; })
         .def_prop_ro("address", [](const PyBuffer& b) { return b.get().address; })
+        .def_prop_ro("memory", [](const PyBuffer& b) { return b.get().memory; },
+                     "The BufferMemory it was created with.")
+        .def_prop_ro("mapped", [](const PyBuffer& b) { return b.get().mapped != nullptr; },
+                     "The CPU writes and reads it directly (SHARED, DYNAMIC).")
+        .def_prop_ro("device_local", [](const PyBuffer& b) { return b.get().device_local; },
+                     "The allocation landed in video memory (fast for the GPU).")
         .def(
             "write",
             [](PyBuffer& b, nb::handle data, std::size_t offset) {
-                const pvk::GpuBuffer& buf = b.get();
+                b.get();
                 BytesView raw(data);
-                if (offset + raw.size() > buf.size) throw nb::value_error("write() past the end of the buffer");
-                std::memcpy(static_cast<std::uint8_t*>(buf.mapped) + offset, raw.data(), raw.size());
-                b.rm->gpu().flush_buffer(buf, offset, raw.size());
+                if (offset > b.get().size || raw.size() > b.get().size - offset)
+                    throw nb::value_error("write() past the end of the buffer");
+                b.rm->write_buffer(b.handle, raw.data(), raw.size(), offset);
             },
             "data"_a, "offset"_a = 0,
-            "Copy bytes into the buffer. The GPU sees them in frames submitted afterwards; "
-            "don't overwrite data that frames in flight still read.")
+            "Copy bytes into the buffer. The GPU sees them in frames submitted afterwards. "
+            "Mapped buffers are written in place: don't overwrite data that frames in flight "
+            "still read. GPU buffers get a staging copy that runs before the next frame.")
         .def(
             "read",
             [](PyBuffer& b, std::int64_t size, std::size_t offset) {
@@ -236,15 +256,20 @@ void bind_resources(nb::module_& m) {
                 const std::size_t n = size < 0 ? buf.size - std::min<std::size_t>(offset, buf.size)
                                                : static_cast<std::size_t>(size);
                 if (offset + n > buf.size) throw nb::value_error("read() past the end of the buffer");
-                b.rm->gpu().invalidate_buffer(buf, offset, n);
-                return nb::bytes(static_cast<const char*>(buf.mapped) + offset, n);
+                std::string out(n, char{0});
+                b.rm->read_buffer(b.handle, out.data(), n, offset);
+                return nb::bytes(out.data(), n);
             },
             "size"_a = -1, "offset"_a = 0,
-            "Copy bytes out. Call Renderer.wait_idle() first to see the GPU's latest writes.")
+            "Copy bytes out. For mapped buffers, call Renderer.wait_idle() first to see the "
+            "GPU's latest writes; GPU buffers wait for the GPU themselves.")
         .def("release", &PyBuffer::release)
         .def("__repr__", [](const PyBuffer& b) {
             if (!b.rm || !b.rm->alive() || !b.rm->buffer(b.handle)) return std::string("<Buffer (released)>");
-            return "<Buffer " + std::to_string(b.get().size) + " bytes>";
+            const char* kind = b.get().memory == pvk::MemoryUsage::GpuOnly   ? "gpu"
+                               : b.get().memory == pvk::MemoryUsage::Dynamic ? "dynamic"
+                                                                             : "shared";
+            return "<Buffer " + std::to_string(b.get().size) + " bytes " + kind + ">";
         });
 
     nb::class_<PyShader>(m, "Shader", "A compiled shader module (SPIR-V plus reflection).")

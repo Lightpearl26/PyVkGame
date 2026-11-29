@@ -1,0 +1,34 @@
+#version 460
+// Ember Crypt: moves the fireflies. The particles live in a Buffer that only the GPU
+// updates; Python wrote the initial state once. Compute and drawing share it through its
+// device address (buffer_reference).
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 64) in;
+
+struct Particle {
+    vec4 pos_vel;  // x, y, vx, vy (world pixels, pixels per second)
+    vec4 info;     // home x, home y, phase, size
+};
+layout(buffer_reference, std430) buffer Particles { Particle p[]; };
+
+layout(push_constant) uniform Push {
+    Particles particles;
+    uint count;
+    float dt;
+    float time;
+} pc;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count) return;
+    Particle q = pc.particles.p[i];
+    const float phase = q.info.z;
+    // Wander around a home position: a swirling force plus a spring back home.
+    const vec2 swirl = vec2(sin(pc.time * 0.7 + phase * 3.1), cos(pc.time * 0.9 + phase * 1.7));
+    const vec2 home = q.info.xy - q.pos_vel.xy;
+    vec2 vel = q.pos_vel.zw + (swirl * 40.0 + home * 0.6) * pc.dt;
+    vel *= 1.0 - 0.8 * pc.dt;  // drag
+    q.pos_vel = vec4(q.pos_vel.xy + vel * pc.dt, vel);
+    pc.particles.p[i] = q;
+}

@@ -12,6 +12,14 @@ Vulkan 1.3; the API is Python (nanobind bindings).
 > an optional NVIDIA Streamline module (Reflex low latency + DLSS Super Resolution, Windows).
 > The original pure-Python prototype (0.1) is on `main`.
 
+## Documentation
+
+- [docs/README.md](docs/README.md): index of the documentation.
+- [Getting started](docs/getting-started.md), the [API reference](docs/reference.md) and seven
+  topic [guides](docs/README.md#guides).
+- [Tutorial: Ember Crypt](docs/tutorial/README.md): a complete game built in 10 chapters that
+  uses every feature (`python examples/ember_crypt/main.py`).
+
 ## Goals
 
 - Use the GPU as much as possible: bindless textures, instanced batches, few

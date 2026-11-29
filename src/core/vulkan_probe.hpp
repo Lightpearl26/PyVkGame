@@ -54,6 +54,10 @@ DeviceInfo describe_device(VkPhysicalDevice device);
 
 /// Make sure the Vulkan loader is loaded through volk. Returns false if absent.
 bool load_vulkan_loader();
+/// Point volk at another vkGetInstanceProcAddr (the Streamline interposer).
+void use_custom_loader(PFN_vkGetInstanceProcAddr get_instance_proc_addr);
+/// Point volk back at the system Vulkan loader after use_custom_loader().
+void restore_default_loader();
 
 /// Register the instance owned by the live Context (or VK_NULL_HANDLE). probe_vulkan()
 /// reloads its function pointers afterwards, since volk keeps them in globals.

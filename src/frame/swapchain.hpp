@@ -38,6 +38,9 @@ public:
 
     /// Rebuild for a new size / vsync setting. The caller must ensure the GPU is idle.
     void recreate(std::uint32_t fb_width, std::uint32_t fb_height, bool vsync);
+    /// The surface currently has a drawable area (Windows reports 0×0 while a window is
+    /// minimised or hidden, and no swapchain can be created then).
+    [[nodiscard]] bool surface_has_area() const;
 
     [[nodiscard]] VkSwapchainKHR handle() const noexcept { return swapchain_; }
     [[nodiscard]] VkFormat format() const noexcept { return format_.format; }

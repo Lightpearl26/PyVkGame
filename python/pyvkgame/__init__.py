@@ -1,6 +1,6 @@
 """PyVkGame — GPU-first Vulkan graphics library (native C++ core, Python API)."""
 
-from . import compilers, keys, raytracing
+from . import compilers, keys, raytracing, streamline
 from ._core import (
     MISSING_TEXTURE,
     MOD_ALT,
@@ -15,6 +15,7 @@ from ._core import (
     Camera,
     CursorMode,
     DeviceInfo,
+    DlssQuality,
     Effect,
     Event,
     EventType,
@@ -31,6 +32,7 @@ from ._core import (
     PyVkGameError,
     RayGeometry,
     RayScene,
+    ReflexMode,
     Renderer,
     ScaleMode,
     Shader,
@@ -109,6 +111,9 @@ __all__ = [
     "RayGeometry",
     "RayScene",
     "raytracing",
+    "DlssQuality",
+    "ReflexMode",
+    "streamline",
     "Renderer",
     "Shader",
     "ShaderStage",

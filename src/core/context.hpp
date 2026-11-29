@@ -20,6 +20,9 @@ struct ContextConfig {
     std::optional<bool> validation;
     /// Device override: index or name substring. Default: PYVKGAME_DEVICE, then best score.
     std::optional<std::string> device;
+    /// Route Vulkan through NVIDIA Streamline (sl.interposer) for Reflex and DLSS. Falls back
+    /// to the plain loader, with a warning, when the runtime is missing or slInit fails.
+    bool streamline = false;
 };
 
 struct ValidationStats {
@@ -50,6 +53,8 @@ public:
     [[nodiscard]] bool ray_query() const noexcept { return ray_query_; }
     /// VK_EXT_debug_utils is enabled: command labels show up in RenderDoc / Nsight.
     [[nodiscard]] bool debug_labels() const noexcept { return debug_utils_; }
+    /// Vulkan goes through the Streamline interposer (see pvk::Streamline).
+    [[nodiscard]] bool streamline() const noexcept { return streamline_; }
     [[nodiscard]] ValidationStats validation_stats() const noexcept;
 
     void wait_idle() const;
@@ -76,6 +81,7 @@ private:
     bool storage_images_ = false;
     bool ray_query_ = false;
     bool debug_utils_ = false;
+    bool streamline_ = false;
     std::atomic<std::uint32_t> validation_errors_{0};
     std::atomic<std::uint32_t> validation_warnings_{0};
 };

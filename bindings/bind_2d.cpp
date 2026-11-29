@@ -114,7 +114,9 @@ void bind_2d(nb::module_& m) {
     nb::enum_<pvk::ScaleMode>(m, "ScaleMode", "How the logical canvas is scaled into the window.")
         .value("FIT", pvk::ScaleMode::Fit, "Keep the aspect ratio, letterbox the rest.")
         .value("INTEGER", pvk::ScaleMode::Integer, "Whole-number scales only (crisp pixel art).")
-        .value("STRETCH", pvk::ScaleMode::Stretch, "Fill the window, ignoring the aspect ratio.");
+        .value("STRETCH", pvk::ScaleMode::Stretch, "Fill the window, ignoring the aspect ratio.")
+        .value("DLSS", pvk::ScaleMode::Dlss,
+               "Like FIT, upscaled by NVIDIA DLSS when available (Renderer(streamline=True)).");
 
     nb::enum_<pvk::TextAlign>(m, "TextAlign")
         .value("LEFT", pvk::TextAlign::Left)

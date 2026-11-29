@@ -10,6 +10,7 @@
 #include <limits>
 
 #include "core/error.hpp"
+#include "embedded/dlss_motion_comp.hpp"
 #include "embedded/fullscreen_vert.hpp"
 #include "embedded/present_frag.hpp"
 #include "embedded/sprite_frag.hpp"
@@ -114,7 +115,8 @@ Renderer::Renderer(Window& window, const RendererConfig& config)
       logical_size_(config.logical_size),
       scale_mode_(config.scale_mode),
       scale_filter_(config.scale_filter),
-      vsync_(config.vsync) {
+      vsync_(config.vsync),
+      reflex_mode_(config.reflex_mode) {
     start_time_ = now_seconds();
     if (logical_size_ && (logical_size_->first == 0 || logical_size_->second == 0))
         throw Error("logical_size must be at least 1×1");
@@ -135,6 +137,7 @@ Renderer::Renderer(Window& window, const RendererConfig& config)
         create_present_semaphores();
         ensure_builtin_pipelines();
         ensure_canvas();
+        if (streamline_active()) Streamline::instance().set_reflex_options(reflex_mode_, reflex_limit_us_);
     } catch (...) {
         close();
         throw;
@@ -159,7 +162,11 @@ void Renderer::close() {
     if (resources_) resources_->shutdown();  // Python objects may still hold the (dead) manager
     resources_.reset();
     gpu_.reset();
-    context_.reset();
+    context_.reset();  // shuts Streamline down (DLSS resources included)
+    dlss_ = DlssState{};
+    dlss_motion_pipeline_ = Handle{};
+    simulation_open_ = false;
+    render_submit_open_ = false;
     in_frame_ = false;
 }
 
@@ -372,7 +379,10 @@ bool Renderer::ensure_swapchain() {
         if (e.width != static_cast<std::uint32_t>(w) || e.height != static_cast<std::uint32_t>(h))
             needs_rebuild_ = true;
     }
-    if (needs_rebuild_) rebuild_swapchain();
+    if (needs_rebuild_) {
+        if (!swapchain_->surface_has_area()) return false;  // hidden/minimised: like minimized()
+        rebuild_swapchain();
+    }
     return true;
 }
 
@@ -449,6 +459,12 @@ SpriteInstance* Renderer::push_sprites(std::size_t count) {
     require_frame("Drawing");
     const std::size_t first = sprites_.size();
     if (first + count > std::numeric_limits<std::uint32_t>::max()) throw Error("Too many sprites");
+    if (target_.is_null() && scale_mode_ == ScaleMode::Dlss) {  // DLSS motion camera vote
+        auto it = std::find_if(canvas_cameras_.begin(), canvas_cameras_.end(),
+                               [&](const auto& e) { return e.first == camera_; });
+        if (it == canvas_cameras_.end()) canvas_cameras_.emplace_back(camera_, count);
+        else it->second += count;
+    }
     // Extend the previous run when nothing changed, so consecutive sprites share a draw call.
     if (!commands_.empty()) {
         Command& last = commands_.back();
@@ -673,6 +689,13 @@ std::pair<float, float> Renderer::draw_text(Font& font, std::u32string_view text
 bool Renderer::begin_frame() {
     if (!context_) throw Error("Renderer is closed");
     if (in_frame_) throw Error("begin_frame() called twice without end_frame()");
+    begin_simulation();  // no-op when the game already called it (or without Streamline)
+    if (streamline_active() && !render_submit_open_) {
+        // Game logic is over; waiting for a frame slot and recording count as render submit.
+        Streamline::instance().marker(LatencyMarker::SimulationEnd);
+        Streamline::instance().marker(LatencyMarker::RenderSubmitStart);
+        render_submit_open_ = true;
+    }
     if (!ensure_swapchain()) return false;
     if (auto_reload_) {
         const double now = now_seconds();
@@ -702,9 +725,11 @@ bool Renderer::begin_frame() {
     check(vkResetFences(device, 1, &f.in_flight), "vkResetFences");
     check(vkResetCommandPool(device, f.pool, 0), "vkResetCommandPool");
     ensure_canvas();
+    prepare_dlss();
     commands_.clear();
     sprites_.clear();
     labels_.clear();
+    canvas_cameras_.clear();
     label_depth_ = 0;
     target_ = Handle{};
     camera_ = Camera{};
@@ -959,7 +984,7 @@ Handle Renderer::record_post_effects(VkCommandBuffer cmd) {
 }
 
 void Renderer::record_present(VkCommandBuffer cmd, VkImage image, VkImageView view,
-                              VkExtent2D extent, Handle shown) {
+                              VkExtent2D extent, Handle shown, Filter filter) {
     image_barrier(cmd, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
                   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -992,7 +1017,7 @@ void Renderer::record_present(VkCommandBuffer cmd, VkImage image, VkImageView vi
                                 0, 1, &set, 0, nullptr);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                           resources_->pipeline(present_pipeline_)->handle);
-        const std::uint32_t push[2] = {canvas->index, sampler_index(scale_filter_, Wrap::Clamp)};
+        const std::uint32_t push[2] = {canvas->index, sampler_index(filter, Wrap::Clamp)};
         vkCmdPushConstants(cmd, resources_->pipeline_layout(), VK_SHADER_STAGE_ALL, 0, sizeof push,
                            push);
         vkCmdDraw(cmd, 3, 1, 0, 0);
@@ -1029,8 +1054,10 @@ std::optional<Capture> Renderer::end_frame(bool capture) {
     const VkDeviceAddress sprite_address =
         sprite_buffers_->upload(current_frame_, sprites_.data(), sprites_.size());
     record_passes(cmd, sprite_address);
-    const Handle shown = record_post_effects(cmd);
-    record_present(cmd, image, swapchain_->view(image_index_), extent, shown);
+    const Handle post = record_post_effects(cmd);
+    Filter present_filter = scale_filter_;
+    const Handle shown = record_dlss(cmd, post, present_filter);
+    record_present(cmd, image, swapchain_->view(image_index_), extent, shown, present_filter);
 
     GpuBuffer readback;
     if (capture) {
@@ -1092,6 +1119,12 @@ std::optional<Capture> Renderer::end_frame(bool capture) {
         throw VulkanError("vkQueueSubmit2", r);
     }
     gpu_->mark_submitted();
+    Streamline& sl = Streamline::instance();
+    const bool markers = streamline_active();
+    if (markers) {
+        sl.marker(LatencyMarker::RenderSubmitEnd);
+        sl.marker(LatencyMarker::PresentStart);
+    }
 
     VkSwapchainKHR swapchain = swapchain_->handle();
     VkPresentInfoKHR present{};
@@ -1102,6 +1135,9 @@ std::optional<Capture> Renderer::end_frame(bool capture) {
     present.pSwapchains = &swapchain;
     present.pImageIndices = &image_index_;
     const VkResult presented = vkQueuePresentKHR(context_->queue(), &present);
+    if (markers) sl.marker(LatencyMarker::PresentEnd);
+    simulation_open_ = false;
+    render_submit_open_ = false;
     if (presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR) {
         needs_rebuild_ = true;
     } else if (presented != VK_SUCCESS) {
@@ -1129,6 +1165,268 @@ std::optional<Capture> Renderer::end_frame(bool capture) {
     current_frame_ = (current_frame_ + 1) % kFramesInFlight;
     ++frame_count_;
     return result;
+}
+
+// ---------------------------------------------------------------- Streamline: Reflex + DLSS
+
+bool Renderer::streamline_active() const noexcept { return context_ && context_->streamline(); }
+
+std::string Renderer::streamline_error() const {
+    const Streamline& sl = Streamline::instance();
+    if (!streamline_active()) {
+        if (!sl.last_error().empty()) return sl.last_error();
+        return "Streamline is off (create the Renderer with streamline=True)";
+    }
+    if (sl.reflex_supported() && sl.dlss_supported()) return {};
+    if (!sl.last_error().empty()) return sl.last_error();
+    std::string why;
+    if (!sl.reflex_supported())
+        why = "Reflex is not supported here (sl.reflex.dll/sl.pcl.dll missing or driver too old)";
+    if (!sl.dlss_supported()) {
+        if (!why.empty()) why += "; ";
+        why += "DLSS is not supported here (sl.dlss.dll/nvngx_dlss.dll missing or not an RTX GPU)";
+    }
+    return why;
+}
+
+void Renderer::begin_simulation() {
+    if (!context_) throw Error("Renderer is closed");
+    if (in_frame_) throw Error("begin_simulation() must be called before begin_frame()");
+    if (simulation_open_ || !streamline_active()) return;
+    Streamline& sl = Streamline::instance();
+    sl.new_frame(frame_count_);
+    sl.reflex_sleep();
+    sl.marker(LatencyMarker::SimulationStart);
+    simulation_open_ = true;
+}
+
+bool Renderer::reflex_available() const noexcept {
+    return streamline_active() && Streamline::instance().reflex_supported();
+}
+
+bool Renderer::reflex_low_latency_available() const {
+    return reflex_available() && Streamline::instance().reflex_low_latency_available();
+}
+
+void Renderer::set_reflex_mode(ReflexMode mode) {
+    reflex_mode_ = mode;
+    if (streamline_active()) Streamline::instance().set_reflex_options(reflex_mode_, reflex_limit_us_);
+}
+
+void Renderer::set_reflex_frame_limit_us(std::uint32_t us) {
+    reflex_limit_us_ = us;
+    if (streamline_active()) Streamline::instance().set_reflex_options(reflex_mode_, reflex_limit_us_);
+}
+
+LatencyReport Renderer::latency_report() const {
+    if (!reflex_available()) return {};
+    return Streamline::instance().latency_report();
+}
+
+bool Renderer::dlss_available() const noexcept {
+    return streamline_active() && Streamline::instance().dlss_supported() && resources_ &&
+           resources_->storage_supported();
+}
+
+std::pair<std::uint32_t, std::uint32_t> Renderer::dlss_render_size(DlssQuality quality) const {
+    if (!context_) throw Error("Renderer is closed");
+    const VkExtent2D e = swapchain_extent();
+    Streamline::RenderSize rs;
+    if (dlss_available() && Streamline::instance().dlss_render_size(quality, e.width, e.height, rs))
+        return {rs.width, rs.height};
+    const float scale = dlss_scale_factor(quality);
+    return {std::max<std::uint32_t>(1, std::uint32_t(std::lround(float(e.width) / scale))),
+            std::max<std::uint32_t>(1, std::uint32_t(std::lround(float(e.height) / scale)))};
+}
+
+Camera Renderer::frame_motion_camera() const noexcept {
+    if (motion_camera_) return *motion_camera_;
+    const auto best = std::max_element(
+        canvas_cameras_.begin(), canvas_cameras_.end(),
+        [](const auto& a, const auto& b) { return a.second < b.second; });
+    return best != canvas_cameras_.end() ? best->first : Camera{};
+}
+
+void Renderer::release_dlss() noexcept {
+    if (resources_ && resources_->alive()) {
+        for (Handle* h : {&dlss_.depth, &dlss_.motion, &dlss_.output}) {
+            if (!h->is_null()) resources_->destroy_texture(*h);  // freed once the GPU is done
+        }
+    }
+    dlss_.depth = dlss_.motion = dlss_.output = Handle{};
+    dlss_.in_w = dlss_.in_h = dlss_.out_w = dlss_.out_h = 0;
+}
+
+void Renderer::prepare_dlss() {
+    dlss_.ready = false;
+    if (scale_mode_ != ScaleMode::Dlss) {
+        dlss_.status = "scale_mode is not DLSS";
+        dlss_.quality.reset();
+        dlss_.has_prev = false;
+        return;
+    }
+    if (!dlss_available()) {
+        dlss_.status = streamline_error();
+        if (dlss_.status.empty()) dlss_.status = "DLSS is unavailable";
+        dlss_.quality.reset();
+        return;
+    }
+    const auto [in_w, in_h] = logical_size();
+    const Viewport v = viewport();
+    if (v.width < in_w || v.height < in_h || in_w == 0 || in_h == 0) {
+        dlss_.status = "the window viewport is smaller than the canvas (DLSS only upscales)";
+        dlss_.quality.reset();
+        return;
+    }
+    // The mode closest to the actual ratio, as long as it accepts this render size
+    // (DLSS takes any render size within the range of a mode).
+    Streamline& sl = Streamline::instance();
+    const float ratio = std::min(float(v.width) / float(in_w), float(v.height) / float(in_h));
+    std::vector<DlssQuality> order = {DlssQuality::Dlaa, DlssQuality::Quality,
+                                      DlssQuality::Balanced, DlssQuality::Performance,
+                                      DlssQuality::UltraPerformance};
+    std::stable_sort(order.begin(), order.end(), [ratio](DlssQuality a, DlssQuality b) {
+        return std::fabs(std::log(ratio / dlss_scale_factor(a))) <
+               std::fabs(std::log(ratio / dlss_scale_factor(b)));
+    });
+    std::optional<DlssQuality> chosen;
+    for (DlssQuality q : order) {
+        Streamline::RenderSize rs;
+        if (!sl.dlss_render_size(q, v.width, v.height, rs)) continue;
+        const bool ranged = rs.max_width > 0 && rs.max_height > 0;
+        const bool fits = ranged ? (in_w >= rs.min_width && in_w <= rs.max_width &&
+                                    in_h >= rs.min_height && in_h <= rs.max_height)
+                                 : (in_w == rs.width && in_h == rs.height);
+        if (fits) {
+            chosen = q;
+            break;
+        }
+    }
+    if (!chosen) {
+        dlss_.status = "the canvas size is outside the range of every DLSS mode for this window";
+        dlss_.quality.reset();
+        return;
+    }
+    if (dlss_.depth.is_null() || in_w != dlss_.in_w || in_h != dlss_.in_h ||
+        v.width != dlss_.out_w || v.height != dlss_.out_h) {
+        if (!dlss_.depth.is_null()) {
+            context_->wait_idle();  // frames in flight may still use the internal DLSS images
+            sl.dlss_free();
+        }
+        release_dlss();
+        dlss_.depth = resources_->create_storage_texture(in_w, in_h, TextureFormat::R32Float);
+        dlss_.motion = resources_->create_storage_texture(in_w, in_h, TextureFormat::Rgba16Float);
+        dlss_.output =
+            resources_->create_storage_texture(v.width, v.height, TextureFormat::Rgba16Float);
+        dlss_.in_w = in_w;
+        dlss_.in_h = in_h;
+        dlss_.out_w = v.width;
+        dlss_.out_h = v.height;
+        dlss_.reset = true;
+    }
+    if (chosen != dlss_.quality) dlss_.reset = true;
+    dlss_.quality = chosen;
+    dlss_.ready = true;
+    dlss_.status.clear();
+}
+
+Handle Renderer::record_dlss(VkCommandBuffer cmd, Handle shown, Filter& filter) {
+    dlss_.active = false;
+    if (!dlss_.ready) return shown;
+    auto color = resources_->texture_access(shown);
+    auto depth = resources_->texture_access(dlss_.depth);
+    auto motion = resources_->texture_access(dlss_.motion);
+    auto output = resources_->texture_access(dlss_.output);
+    if (!color || !depth || !motion || !output || color->info->width != dlss_.in_w ||
+        color->info->height != dlss_.in_h) {
+        dlss_.status = "DLSS images do not match the canvas";
+        return shown;
+    }
+    if (dlss_motion_pipeline_.is_null()) {
+        const ShaderModule cs =
+            shaders_->from_spirv(words(kDlssMotionCompSpirv), "<builtin>/dlss_motion.comp");
+        dlss_motion_pipeline_ = resources_->create_compute_pipeline(cs, "<builtin>/dlss_motion");
+    }
+    // Storage textures stay in GENERAL once their initial clear ran (start of this frame).
+    for (TextureAccess* a : {&*depth, &*motion, &*output}) {
+        if (*a->layout != VK_IMAGE_LAYOUT_GENERAL) {
+            image_barrier(cmd, a->image, *a->layout, VK_IMAGE_LAYOUT_GENERAL,
+                          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                          VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+            *a->layout = VK_IMAGE_LAYOUT_GENERAL;
+        }
+    }
+
+    // 1. Motion vectors from the camera change (the previous DLSS pass read them: barrier).
+    const Camera cam = frame_motion_camera();
+    const Camera prev = dlss_.has_prev ? dlss_.prev_camera : cam;
+    struct MotionPush {
+        std::uint32_t dst, pad;
+        float size[2], pos[2], zoom, rotation, prev_pos[2], prev_zoom, prev_rotation;
+    } push{motion->info->index, 0,          {float(dlss_.in_w), float(dlss_.in_h)},
+           {cam.x, cam.y},      cam.zoom,   cam.rotation,
+           {prev.x, prev.y},    prev.zoom,  prev.rotation};
+    memory_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                   VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    VkDescriptorSet set = resources_->descriptor_set();
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                      resources_->pipeline(dlss_motion_pipeline_)->handle);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, resources_->pipeline_layout(), 0,
+                            1, &set, 0, nullptr);
+    vkCmdPushConstants(cmd, resources_->pipeline_layout(), VK_SHADER_STAGE_ALL, 0, sizeof push,
+                       &push);
+    vkCmdDispatch(cmd, (dlss_.in_w + 7) / 8, (dlss_.in_h + 7) / 8, 1);
+    ++stats_.dispatches;
+    memory_barrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                   VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+
+    // 2. The input colour is read by DLSS.
+    if (*color->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        image_barrier(cmd, color->image, *color->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT);
+        *color->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+
+    // 3. DLSS records its own compute work (and rebinds pipelines and descriptor sets).
+    auto image = [](const TextureAccess& a) {
+        DlssImage img;
+        img.image = a.image;
+        img.view = a.view;
+        img.layout = *a.layout;
+        img.format = to_vk(a.info->format);
+        img.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        if (a.info->render_target) img.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        if (a.info->storage) img.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+        img.width = a.info->width;
+        img.height = a.info->height;
+        return img;
+    };
+    DlssInputs in;
+    in.color = image(*color);
+    in.depth = image(*depth);
+    in.motion = image(*motion);
+    in.output = image(*output);
+    in.quality = *dlss_.quality;
+    in.reset = dlss_.reset || !dlss_.has_prev;
+    Streamline& sl = Streamline::instance();
+    if (!sl.dlss_evaluate(cmd, in)) {
+        dlss_.status = "DLSS evaluation failed: " + sl.last_error();
+        return shown;
+    }
+    memory_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                   VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+    dlss_.prev_camera = cam;
+    dlss_.has_prev = true;
+    dlss_.reset = false;
+    dlss_.active = true;
+    filter = Filter::Nearest;  // the output already has the size of the viewport
+    return dlss_.output;
 }
 
 }  // namespace pvk

@@ -80,6 +80,7 @@ nb::object capture_to_numpy(pvk::Capture&& capture) {
 }  // namespace
 
 void bind_renderer(nb::module_& m) {
+    bind_streamline_types(m);
     auto cls = nb::class_<pvk::Renderer>(m, "Renderer", "Vulkan renderer bound to one window.",
                                          nb::dynamic_attr());
     cls.def(
@@ -87,7 +88,8 @@ void bind_renderer(nb::module_& m) {
             [](pvk::Renderer* self, pvk::Window& window, bool vsync, std::optional<bool> validation,
                std::optional<std::string> device, std::string app_name, nb::object cache_dir,
                std::optional<std::pair<std::uint32_t, std::uint32_t>> logical_size,
-               pvk::ScaleMode scale_mode, pvk::Filter scale_filter, bool hot_reload) {
+               pvk::ScaleMode scale_mode, pvk::Filter scale_filter, bool hot_reload,
+               bool streamline, pvk::ReflexMode reflex_mode) {
                 pvk::RendererConfig config;
                 config.logical_size = logical_size;
                 config.scale_mode = scale_mode;
@@ -96,6 +98,8 @@ void bind_renderer(nb::module_& m) {
                 config.context.validation = validation;
                 config.context.device = std::move(device);
                 config.context.app_name = std::move(app_name);
+                config.context.streamline = streamline;
+                config.reflex_mode = reflex_mode;
                 if (!cache_dir.is_none()) config.cache_dir = std::filesystem::path(to_path(cache_dir));
                 new (self) pvk::Renderer(window, config);
                 self->set_auto_reload(hot_reload);
@@ -103,9 +107,12 @@ void bind_renderer(nb::module_& m) {
             "window"_a, "vsync"_a = true, "validation"_a = nb::none(), "device"_a = nb::none(),
             "app_name"_a = "PyVkGame", "cache_dir"_a = nb::none(), "logical_size"_a = nb::none(),
             "scale_mode"_a = pvk::ScaleMode::Fit, "scale_filter"_a = pvk::Filter::Linear,
-            "hot_reload"_a = false, nb::keep_alive<1, 2>(),
+            "hot_reload"_a = false, "streamline"_a = false,
+            "reflex_mode"_a = pvk::ReflexMode::Off, nb::keep_alive<1, 2>(),
             "logical_size: canvas size the game draws in, e.g. (1920, 1080); None follows the "
-            "window. cache_dir: shader/pipeline cache folder (None = default, '' = disabled).")
+            "window. cache_dir: shader/pipeline cache folder (None = default, '' = disabled). "
+            "streamline: route Vulkan through NVIDIA Streamline for Reflex and DLSS (Windows; "
+            "falls back silently to plain Vulkan when unavailable, see streamline_error).")
         // ---- frame loop
         .def("begin_frame", &pvk::Renderer::begin_frame, nb::call_guard<nb::gil_scoped_release>(),
              "Start a frame. Returns False when nothing can be drawn (e.g. minimised window).")
@@ -272,6 +279,7 @@ void bind_renderer(nb::module_& m) {
     bind_renderer_2d(cls);
     bind_effects(m, cls);
     bind_raytracing(m, cls);
+    bind_streamline(m, cls);
 }
 
 }  // namespace pvkpy

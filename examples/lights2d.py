@@ -7,8 +7,12 @@
 - examples/shaders/light2d.frag lights the floor: for every pixel and every light, a few
   rays towards the light's disc decide how much of it is visible (soft shadows).
 - The mouse carries a light. Shaders reload while the demo runs.
+- NVIDIA Streamline (optional, Windows + RTX, see pyvkgame.streamline): --dlss renders the
+  1280×720 canvas into a larger window (1920×1080 by default) and lets DLSS upscale it;
+  --reflex turns on Reflex low latency. The title shows the DLSS mode and Reflex latency.
 
     python examples/lights2d.py [--frames N] [--screenshot out.png]
+                                [--dlss] [--reflex off|low_latency|boost] [--window WxH]
 
 Keys: 1-8 rays per light · SPACE pause the lights · ESC quit
 """
@@ -78,14 +82,40 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--frames", type=int)
     parser.add_argument("--screenshot", help="save the last frame as a PNG")
+    parser.add_argument("--dlss", action="store_true", help="upscale the canvas with DLSS")
+    parser.add_argument(
+        "--reflex",
+        choices=["off", "low_latency", "boost"],
+        help="NVIDIA Reflex mode (enables Streamline)",
+    )
+    parser.add_argument("--window", help="window size, e.g. 1920x1080")
     args = parser.parse_args()
 
-    window = pv.Window("PyVkGame — 2D lights and ray-traced shadows", *SIZE)
-    renderer = pv.Renderer(window, vsync=not args.frames, logical_size=SIZE)
+    use_streamline = args.dlss or args.reflex is not None
+    if args.window:
+        width, height = (int(v) for v in args.window.lower().split("x"))
+        window_size = (width, height)
+    else:
+        window_size = (1920, 1080) if args.dlss else SIZE
+    title = "PyVkGame — 2D lights and ray-traced shadows"
+    window = pv.Window(title, *window_size)
+    renderer = pv.Renderer(
+        window,
+        vsync=not args.frames,
+        logical_size=SIZE,
+        scale_mode=pv.ScaleMode.DLSS if args.dlss else pv.ScaleMode.FIT,
+        streamline=use_streamline,
+        reflex_mode=pv.ReflexMode[(args.reflex or "off").upper()],
+    )
     if not renderer.ray_query_supported:
         raise SystemExit("This GPU has no ray query support (VK_KHR_ray_query).")
     renderer.hot_reload = True
     print(f"GPU: {renderer.device.name}")
+    if use_streamline:
+        print(
+            f"Streamline: active={renderer.streamline_active} reflex={renderer.reflex_available} "
+            f"dlss={renderer.dlss_available} {renderer.streamline_error}"
+        )
 
     walls = renderer.create_ray_geometry(*wall_boxes(WALLS))
     crate = renderer.create_ray_geometry(*wall_boxes([CRATE]))
@@ -111,8 +141,10 @@ def main() -> None:
     start = time.perf_counter()
     paused_at: float | None = None
     floor_ready = False
+    last_title = 0.0
     with renderer:
         while not window.should_close:
+            renderer.begin_simulation()  # Reflex sleeps here, before input and updates
             window.poll_events()
             if pressed(keys.ESCAPE):
                 window.close()
@@ -165,12 +197,29 @@ def main() -> None:
                 print(f"screenshot saved to {args.screenshot}")
             for error in renderer.shader_errors:
                 print("shader error:", error.splitlines()[0])
+            if use_streamline and time.perf_counter() - last_title > 0.5:
+                last_title = time.perf_counter()
+                parts = [title]
+                if args.dlss:
+                    quality = renderer.dlss_quality
+                    parts.append(f"DLSS {quality.name}" if quality else "DLSS off")
+                report = renderer.latency_report()
+                if report["available"]:
+                    parts.append(f"Reflex {renderer.reflex_mode.name} {report['total_ms']:.1f} ms")
+                window.title = " · ".join(parts)
             if args.frames and renderer.frame_count >= args.frames:
                 elapsed = time.perf_counter() - start
                 print(
                     f"{renderer.frame_count} frames | FPS {renderer.frame_count / elapsed:.0f} "
                     f"| validation errors {renderer.validation_errors}"
                 )
+                if args.dlss:
+                    print(
+                        f"DLSS: active={renderer.dlss_active} quality={renderer.dlss_quality} "
+                        f"{renderer.dlss_status}"
+                    )
+                if use_streamline:
+                    print("Reflex latency:", renderer.latency_report())
                 window.close()
 
 

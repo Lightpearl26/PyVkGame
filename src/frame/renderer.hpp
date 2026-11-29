@@ -21,6 +21,7 @@
 #include "render2d/sprite_batch.hpp"
 #include "resources/resources.hpp"
 #include "resources/slot_table.hpp"
+#include "streamline/streamline.hpp"
 
 namespace pvk {
 
@@ -42,6 +43,8 @@ struct RendererConfig {
     std::optional<std::pair<std::uint32_t, std::uint32_t>> logical_size;
     ScaleMode scale_mode = ScaleMode::Fit;
     Filter scale_filter = Filter::Linear;
+    /// Reflex mode applied once Streamline is up (needs context.streamline).
+    ReflexMode reflex_mode = ReflexMode::Off;
 };
 
 /// sRGB colour with straight alpha, components in [0, 1].
@@ -171,6 +174,40 @@ public:
     /// Wait until the GPU is idle and free retired resources.
     void wait_idle();
 
+    // ---- NVIDIA Streamline: Reflex + DLSS Super Resolution ---------------------------
+    /// Vulkan goes through Streamline (RendererConfig::context.streamline and runtime found).
+    [[nodiscard]] bool streamline_active() const noexcept;
+    /// Why Streamline (or a feature) is unavailable, "" when everything works.
+    [[nodiscard]] std::string streamline_error() const;
+    /// Start the frame's game logic: Reflex sleep, then the simulation-start marker.
+    /// Optional: begin_frame() calls it when it was not called. No-op without Streamline.
+    void begin_simulation();
+    [[nodiscard]] bool reflex_available() const noexcept;
+    /// The driver reports Reflex low-latency mode as usable.
+    [[nodiscard]] bool reflex_low_latency_available() const;
+    [[nodiscard]] ReflexMode reflex_mode() const noexcept { return reflex_mode_; }
+    void set_reflex_mode(ReflexMode mode);
+    /// Reflex frame limiter in microseconds per frame (0 = off).
+    [[nodiscard]] std::uint32_t reflex_frame_limit_us() const noexcept { return reflex_limit_us_; }
+    void set_reflex_frame_limit_us(std::uint32_t us);
+    [[nodiscard]] LatencyReport latency_report() const;
+
+    [[nodiscard]] bool dlss_available() const noexcept;
+    /// DLSS upscaled the last presented frame.
+    [[nodiscard]] bool dlss_active() const noexcept { return dlss_.active; }
+    /// Mode picked for the current canvas/window ratio (nullopt when DLSS is not in use).
+    [[nodiscard]] std::optional<DlssQuality> dlss_quality() const noexcept { return dlss_.quality; }
+    /// Why DLSS did not run on the last frame ("" when it did).
+    [[nodiscard]] const std::string& dlss_status() const noexcept { return dlss_.status; }
+    /// Canvas size DLSS recommends for `quality` at the current window size.
+    [[nodiscard]] std::pair<std::uint32_t, std::uint32_t> dlss_render_size(DlssQuality quality) const;
+    /// Drop DLSS history on the next frame (scene cut, teleport).
+    void dlss_reset() noexcept { dlss_.reset = true; }
+    /// Camera used for DLSS motion vectors. nullopt (default): the camera that drew the most
+    /// sprites on the canvas this frame.
+    void set_motion_camera(std::optional<Camera> camera) noexcept { motion_camera_ = camera; }
+    [[nodiscard]] std::optional<Camera> motion_camera() const noexcept { return motion_camera_; }
+
     [[nodiscard]] VkExtent2D swapchain_extent() const noexcept;
     [[nodiscard]] VkFormat swapchain_format() const noexcept;
     [[nodiscard]] const char* present_mode() const noexcept;
@@ -243,7 +280,13 @@ private:
     /// Apply post effects to the canvas; returns the texture the present pass should show.
     Handle record_post_effects(VkCommandBuffer cmd);
     void record_present(VkCommandBuffer cmd, VkImage image, VkImageView view, VkExtent2D extent,
-                        Handle shown);
+                        Handle shown, Filter filter);
+    /// Pick the DLSS mode and (re)create its images before the frame records uploads.
+    void prepare_dlss();
+    /// Motion vectors + DLSS; returns the texture to present (`shown` when DLSS is off).
+    Handle record_dlss(VkCommandBuffer cmd, Handle shown, Filter& filter);
+    void release_dlss() noexcept;
+    [[nodiscard]] Camera frame_motion_camera() const noexcept;
     void fill_effect_members(const Pipeline& pipeline, std::uint8_t* push, std::uint32_t push_size,
                              Handle source, VkExtent2D target, Filter filter) const;
     void ensure_post_targets();
@@ -295,6 +338,26 @@ private:
     bool in_frame_ = false;
     Color clear_color_{0.08f, 0.09f, 0.12f, 1.0f};
     Color letterbox_color_{0.0f, 0.0f, 0.0f, 1.0f};
+
+    // Streamline
+    ReflexMode reflex_mode_ = ReflexMode::Off;
+    std::uint32_t reflex_limit_us_ = 0;
+    bool simulation_open_ = false;  ///< begin_simulation() ran for the coming frame
+    bool render_submit_open_ = false;  ///< simulation-end marker sent for the coming frame
+    struct DlssState {
+        Handle depth, motion, output;  ///< storage textures (render, render, output size)
+        std::uint32_t in_w = 0, in_h = 0, out_w = 0, out_h = 0;
+        std::optional<DlssQuality> quality;
+        bool ready = false;   ///< images match this frame's sizes
+        bool reset = true;    ///< drop history on the next evaluation
+        bool active = false;  ///< last frame was upscaled
+        Camera prev_camera;
+        bool has_prev = false;
+        std::string status = "scale_mode is not DLSS";
+    } dlss_;
+    Handle dlss_motion_pipeline_;
+    std::optional<Camera> motion_camera_;
+    std::vector<std::pair<Camera, std::uint64_t>> canvas_cameras_;  ///< sprites per camera
 };
 
 }  // namespace pvk

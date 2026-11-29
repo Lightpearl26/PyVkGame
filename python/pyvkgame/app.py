@@ -24,7 +24,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 
-from ._core import Event, Filter, Renderer, ScaleMode, Window, WindowMode
+from ._core import Event, Filter, ReflexMode, Renderer, ScaleMode, Window, WindowMode
 from .actions import ActionMap, default_actions
 
 
@@ -44,6 +44,8 @@ class App:
     max_steps: int = 5  # updates per frame before dropping time (avoids the spiral of death)
     max_frame_time: float = 0.25
     clear_color: tuple[float, ...] | str = (0.08, 0.09, 0.12)
+    streamline: bool = False  # NVIDIA Reflex + DLSS (pyvkgame.streamline); plain Vulkan if absent
+    reflex_mode: ReflexMode = ReflexMode.OFF
 
     def __init__(self, **options: object) -> None:
         for name, value in options.items():
@@ -65,6 +67,8 @@ class App:
             logical_size=self.logical_size,
             scale_mode=self.scale_mode,
             scale_filter=self.scale_filter,
+            streamline=self.streamline,
+            reflex_mode=self.reflex_mode,
         )
         self.renderer.clear_color = self.clear_color
         self.actions: ActionMap = self.create_actions()
@@ -126,6 +130,8 @@ class App:
         fps_frames, fps_start = 0, last
         try:
             while not self._quit_requested:
+                # Reflex: sleep here so input and updates happen as late as possible.
+                self.renderer.begin_simulation()
                 now = clock()
                 frame_dt = min(now - last, self.max_frame_time)
                 self.frame_time = now - last

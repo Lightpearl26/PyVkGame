@@ -11,6 +11,7 @@
 
 #include "core/error.hpp"
 #include "platform/window.hpp"
+#include "streamline/streamline.hpp"
 
 namespace pvk {
 namespace {
@@ -79,6 +80,17 @@ Context::Context(const Window& window, const ContextConfig& config) {
     }
     owns_slot_ = true;
     try {
+        if (config.streamline) {
+            // slInit must run before vkCreateInstance, and every Vulkan call must then go
+            // through the interposer's vkGetInstanceProcAddr.
+            if (PFN_vkGetInstanceProcAddr gipa = Streamline::instance().initialize()) {
+                use_custom_loader(gipa);
+                streamline_ = true;
+            } else {
+                std::fprintf(stderr, "[pyvkgame] warning: Streamline disabled: %s\n",
+                             Streamline::instance().last_error().c_str());
+            }
+        }
         if (!load_vulkan_loader()) throw Error("Vulkan loader not found");
 #ifdef PYVKGAME_DEBUG
         constexpr bool kDefaultValidation = true;
@@ -109,6 +121,8 @@ Context::~Context() { destroy(); }
 void Context::destroy() noexcept {
     if (device_ != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(device_);
+        // Streamline frees its own GPU resources, so it shuts down while the device lives.
+        if (streamline_) Streamline::instance().shutdown();
         vkDestroyDevice(device_, nullptr);
         device_ = VK_NULL_HANDLE;
     }
@@ -124,6 +138,11 @@ void Context::destroy() noexcept {
         set_active_instance(VK_NULL_HANDLE);
         vkDestroyInstance(instance_, nullptr);
         instance_ = VK_NULL_HANDLE;
+    }
+    if (streamline_) {
+        Streamline::instance().shutdown();  // no-op unless the device was never created
+        restore_default_loader();
+        streamline_ = false;
     }
     if (owns_slot_) {
         g_context_alive = false;
@@ -301,11 +320,22 @@ void Context::create_device() {
     f_as.pNext = &f_rq;
     f_as.accelerationStructure = VK_TRUE;
 
+    // Streamline enables VK_NV_low_latency2 (Reflex) and uses private data slots, but leaves
+    // their requirements to the application: VK_KHR_present_id and the privateData feature.
+    const bool present_id = streamline_ &&
+        device_has_extension(physical_device_, VK_KHR_PRESENT_ID_EXTENSION_NAME);
+    VkPhysicalDevicePresentIdFeaturesKHR f_pid{};
+    f_pid.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR;
+    f_pid.presentId = VK_TRUE;
+    if (ray_query_) f_rq.pNext = present_id ? &f_pid : nullptr;
+
     VkPhysicalDeviceVulkan13Features f13{};
     f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
     f13.dynamicRendering = VK_TRUE;
     f13.synchronization2 = VK_TRUE;
+    f13.privateData = streamline_ ? VK_TRUE : VK_FALSE;  // core in 1.3: always supported
     if (ray_query_) f13.pNext = &f_as;
+    else if (present_id) f13.pNext = &f_pid;
 
     VkPhysicalDeviceVulkan12Features f12{};
     f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -345,6 +375,7 @@ void Context::create_device() {
         extensions.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
         extensions.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
     }
+    if (present_id) extensions.push_back(VK_KHR_PRESENT_ID_EXTENSION_NAME);
 
     VkDeviceCreateInfo create{};
     create.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -357,6 +388,7 @@ void Context::create_device() {
     check(vkCreateDevice(physical_device_, &create, nullptr, &device_), "vkCreateDevice");
     volkLoadDevice(device_);
     vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
+    if (streamline_) Streamline::instance().device_created(physical_device_);
 }
 
 }  // namespace pvk

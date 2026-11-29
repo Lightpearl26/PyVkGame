@@ -103,9 +103,25 @@ DeviceInfo describe_device(VkPhysicalDevice device) {
 
 void set_active_instance(VkInstance instance) noexcept { g_active_instance = instance; }
 
+namespace {
+bool g_loader_loaded = false;
+bool g_custom_loader = false;
+}  // namespace
+
 bool load_vulkan_loader() {
-    static const bool loaded = volkInitialize() == VK_SUCCESS;
-    return loaded;
+    if (!g_loader_loaded && !g_custom_loader) g_loader_loaded = volkInitialize() == VK_SUCCESS;
+    return g_loader_loaded || g_custom_loader;
+}
+
+void use_custom_loader(PFN_vkGetInstanceProcAddr get_instance_proc_addr) {
+    volkInitializeCustom(get_instance_proc_addr);
+    g_custom_loader = true;
+}
+
+void restore_default_loader() {
+    if (!g_custom_loader) return;
+    g_custom_loader = false;
+    g_loader_loaded = volkInitialize() == VK_SUCCESS;
 }
 
 std::string format_version(std::uint32_t packed) {

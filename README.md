@@ -3,13 +3,13 @@
 A GPU-first graphics library for Python games. The core is native C++20 on
 Vulkan 1.3; the API is Python (nanobind bindings).
 
-> **Status: v2 rewrite in progress** (branch `v2`), milestone **M5** done:
+> **Status: v2 rewrite in progress** (branch `v2`), milestone **M6** done:
 > a complete 2D game toolkit with a shader pipeline for effects. It has a fixed logical
 > resolution scaled to any window, batched sprites, shapes, text, render targets and a
 > camera; keyboard, mouse, gamepad and text input, rebindable actions and a fixed-timestep
 > app loop; plus post-processing effects, compute shaders writing textures, shader hot
-> reload and optional Slang/HLSL front ends. **M6 in progress:** ray queries (2D lights and
-> shadows) are done; DLSS comes next.
+> reload and optional Slang/HLSL front ends. **M6:** ray queries (2D lights and shadows) and
+> an optional NVIDIA Streamline module (Reflex low latency + DLSS Super Resolution, Windows).
 > The original pure-Python prototype (0.1) is on `main`.
 
 ## Goals
@@ -31,6 +31,10 @@ Vulkan 1.3; the API is Python (nanobind bindings).
 
 Third-party C++ dependencies are pinned and fetched automatically by CMake: Vulkan-Headers,
 volk, GLFW, Vulkan Memory Allocator, glslang, SPIRV-Reflect, stb_image, FreeType and Catch2.
+
+Optional, Windows only: the [NVIDIA Streamline SDK](https://github.com/NVIDIA-RTX/Streamline)
+(tested with 2.14.16) for Reflex and DLSS. It is not downloaded by the build: point
+`PYVKGAME_STREAMLINE_SDK` at it (see [Build and install](#build-and-install)).
 
 ## Quick start
 
@@ -274,6 +278,75 @@ if (pvk_visible_2d(pc.scene, pixel, pc.light)) colour += light_colour;
 `python examples/lights2d.py` lights a small dungeon with five lights and soft ray-traced
 shadows (four rays per light per pixel, keys 1-8 change it), including a moving crate.
 
+### NVIDIA Reflex and DLSS (M6, optional)
+
+An optional module built on [NVIDIA Streamline](https://github.com/NVIDIA-RTX/Streamline)
+(Windows, NVIDIA GPUs). Without the SDK at build time, or without the runtime DLLs, it still
+compiles and everything degrades gracefully: `pyvkgame.streamline.available` is `False`,
+`Renderer(streamline=True)` falls back to plain Vulkan and `ScaleMode.DLSS` acts like `FIT`.
+
+```python
+import pyvkgame as pv
+from pyvkgame import DlssQuality, ReflexMode, ScaleMode
+
+window = pv.Window("Game", 1920, 1080)
+renderer = pv.Renderer(window, logical_size=(1280, 720), scale_mode=ScaleMode.DLSS,
+                       streamline=True, reflex_mode=ReflexMode.LOW_LATENCY)
+while not window.should_close:
+    renderer.begin_simulation()    # Reflex sleep + marker, before input and game logic
+    window.poll_events()
+    update()
+    if renderer.begin_frame():     # simulation end, render submit start
+        draw()
+        renderer.end_frame()       # render submit end, present start/end
+print(renderer.dlss_quality, renderer.latency_report()["total_ms"])
+```
+
+With `App`, set `streamline = True` and `reflex_mode = ReflexMode.LOW_LATENCY`: the loop
+calls `begin_simulation()` for you.
+
+- **How it plugs in.** With `streamline=True`, `slInit` runs before `vkCreateInstance`, and
+  volk is initialised with the `vkGetInstanceProcAddr` of `sl.interposer.dll`, so every
+  Vulkan call goes through Streamline. The interposer adds the extensions, features and
+  queues the features need; PyVkGame also enables `VK_KHR_present_id` and `privateData`,
+  which Reflex's `VK_NV_low_latency2` needs. Streamline shuts down with the renderer,
+  before the device is destroyed, and volk goes back to the system loader; a later
+  `Renderer` can turn it on again.
+- **Reflex.** Latency markers surround the frame loop: `begin_simulation()` (Reflex sleep,
+  simulation start), `begin_frame()` (simulation end, render submit start), and
+  `end_frame()` (render submit end after `vkQueueSubmit2`, present start/end around
+  `vkQueuePresentKHR`). `begin_frame()` calls `begin_simulation()` if the game did not.
+  `reflex_mode` is `OFF` (markers only), `LOW_LATENCY` or `BOOST`; `reflex_frame_limit_us`
+  caps the frame rate through the driver. `latency_report()` returns the latest Reflex
+  report in milliseconds (simulation, render submit, present, driver, OS queue, GPU render,
+  total).
+- **DLSS Super Resolution** is a scale mode: `ScaleMode.DLSS` lays the canvas out like
+  `FIT`, and when the window viewport is larger than the canvas, DLSS upscales the canvas
+  (after the post-effect chain) to the viewport size, which is then presented 1:1. The
+  mode follows the ratio: about 1× → `DLAA`, 1.5× → `QUALITY`, 1.72× → `BALANCED`,
+  2× → `PERFORMANCE`, 3× → `ULTRA_PERFORMANCE`, as long as the canvas size is within the
+  range DLSS accepts for that mode. `dlss_render_size(quality)` gives the canvas size DLSS
+  recommends for the current window. When DLSS can't run (no RTX, no DLLs, viewport
+  smaller than the canvas), the frame is drawn like `FIT` and `dlss_status` says why.
+- **DLSS inputs in 2D.** Depth is a constant image. Motion vectors come from the camera:
+  a built-in compute shader (`dlss_motion.comp`) works out, for every canvas pixel, where
+  the world point it shows was on the previous frame, from the previous and current camera
+  (scroll, zoom and rotation). The camera is the one that drew the most sprites on the
+  canvas this frame, or `renderer.motion_camera` if you set it. Call `dlss_reset()` after a
+  scene cut or a teleport. There is no jitter, so DLSS works as a temporal upscaler and
+  anti-aliaser on still pixel art.
+- **Runtime DLLs** are looked up in `PYVKGAME_STREAMLINE_DIR`, then the package's
+  `streamline_runtime/` folder (for bundled wheels), then the SDK's `bin/x64` given at
+  build time. Reflex needs `sl.interposer.dll`, `sl.common.dll`, `sl.reflex.dll` and
+  `sl.pcl.dll`; DLSS needs the first two plus `sl.dlss.dll` and `nvngx_dlss.dll`. All the
+  `sl.*.dll` must come from the same Streamline release: PyVkGame checks their versions and
+  ignores a plugin from another release (mixing them crashes the interposer).
+  `pyvkgame.streamline.info()` reports what was found without loading anything.
+
+`python examples/lights2d.py --dlss --reflex low_latency` runs the 2D lights demo in a
+1920×1080 window with a 1280×720 canvas upscaled by DLSS (`QUALITY`), with Reflex on. The
+window title shows the DLSS mode and the measured latency.
+
 ### Effects, compute and hot reload (M5)
 
 **Effects.** An effect is a fragment shader drawn over a whole target. It reads a source
@@ -409,7 +482,7 @@ default), interleaved with sprites in submission order.
 |--------|---------|
 | `Window(title, width, height, mode, resizable, visible, decorated)` | `poll_events()`, `should_close`, `close()`, `size`, `framebuffer_size`, `content_scale`, `minimized`, `mode` (rw), `title` (rw), `show()`, `hide()`, `is_key_down(key)` |
 | `WindowMode` | `WINDOWED`, `BORDERLESS` (desktop resolution, no mode change), `FULLSCREEN` (exclusive) |
-| `Renderer(window, vsync, validation, device, app_name, cache_dir, logical_size, scale_mode, scale_filter)` | `begin_frame()`, `end_frame()`, `clear_color` (rw), `vsync` (rw), `swapchain_size`, `present_mode`, `swapchain_image_count`, `frame_count`, `swapchain_rebuilds`, `device`, `validation_enabled`, `validation_errors`, `validation_warnings`, `close()`, context manager |
+| `Renderer(window, vsync, validation, device, app_name, cache_dir, logical_size, scale_mode, scale_filter, hot_reload, streamline, reflex_mode)` | `begin_frame()`, `end_frame()`, `clear_color` (rw), `vsync` (rw), `swapchain_size`, `present_mode`, `swapchain_image_count`, `frame_count`, `swapchain_rebuilds`, `device`, `validation_enabled`, `validation_errors`, `validation_warnings`, `close()`, context manager |
 | `Renderer` (M2) | `create_texture(pixels \| width, height, srgb)`, `load_texture(path, srgb)`, `create_buffer(size)`, `load_shader(path, stage, defines)`, `compile_shader(source, stage, name, defines)`, `create_pipeline(fragment, vertex, blend, topology, name)`, `create_compute_pipeline(shader)`, `draw(pipeline, vertex_count, instance_count, first_vertex, push)`, `dispatch(pipeline, x, y, z, push)`, `end_frame(capture)`, `wait_idle()`, `texture_count`, `buffer_count`, `pipeline_count`, `max_textures`, `pending_deletions`, `shader_cache_hits`, `shader_compilations`, `cache_dir` |
 | `Renderer` (M3) | `draw_sprite(texture \| region, x, y, width, height, *, src, color, rotation, origin, flip_x, flip_y, filter, wrap)`, `draw_sprites(array)`, `draw_rect`, `draw_line`, `draw_circle`, `draw_ellipse`, `load_font(path, size)`, `font_from_bytes(data, size)`, `draw_text(font, text, x, y, color, max_width, align, line_spacing)`, `create_render_target(w, h)`, `set_target(target \| None)`, `clear(color)`, `camera`, `sprite_blend`, `logical_size`, `scale_mode`, `scale_filter`, `letterbox_color`, `viewport`, `window_to_logical(x, y)`, `frame_stats` |
 | `Texture` | `width`, `height`, `size`, `index`, `srgb`, `valid`, `update(pixels)`, `release()` |
@@ -422,13 +495,16 @@ default), interleaved with sprites in submission order.
 | `Pipeline` | `name`, `compute`, `push_constants`, `push_constant_size`, `workgroup_size`, `pack(values)`, `release()` |
 | `Renderer` (M5) | `load_effect(fragment, blend, filter, name)`, `apply(effect, source, params)`, `post_effects`, `create_storage_texture(w, h, format)`, `storage_textures_supported`, `dispatch_for(pipeline, w, h, d, push)`, `reload_shaders()`, `hot_reload`, `shader_errors`, `register_compiler(ext, fn)`, `unregister_compiler`, `compiler_extensions`, `debug_group(name)`, `time` |
 | `Renderer` (M6) | `ray_query_supported`, `create_ray_geometry(vertices, indices, opaque)`, `create_ray_scene(max_instances)` |
+| `Renderer` (M6, Streamline) | `streamline_active`, `streamline_error`, `begin_simulation()`, `reflex_available`, `reflex_low_latency_available`, `reflex_mode` (rw), `reflex_frame_limit_us` (rw), `latency_report()`, `dlss_available`, `dlss_active`, `dlss_quality`, `dlss_status`, `dlss_render_size(quality)`, `dlss_reset()`, `motion_camera` (rw) |
+| `pyvkgame.streamline` | `available`, `is_available()`, `info()`, `RUNTIME_DIR`, `ReflexMode`, `DlssQuality`, `dlss_scale_factor(quality)`, `dlss_quality_for_ratio(ratio)` |
+| `App` (M6) | `streamline`, `reflex_mode` options; the loop calls `begin_simulation()` |
 | `RayGeometry` | `triangle_count`, `alive`, `release()` |
 | `RayScene` | `set_instances(instances)`, `instance_count`, `max_instances`, `address`, `release()` |
 | `pyvkgame.raytracing` | `wall_segments(segments, depth)`, `wall_boxes(rects, depth)`, `translation(x, y, z)` |
 | `Effect` | `effect[name] = value`, `params`, `filter`, `pipeline`, `push_constants` |
 | `Texture` (M5) | `format`, `render_target`, `storage` |
 | `pyvkgame.compilers` | `enable(renderer)`, `find_slangc()`, `find_dxc()`, `slang_compiler(path)`, `hlsl_compiler(path)`, `INCLUDE_DIR`, `CompilerError` |
-| Enums and constants | `TextureFormat` (RGBA8_SRGB, RGBA8, RGBA16F, RGBA32F, R32F), `BlendMode` (NONE, ALPHA, PREMULTIPLIED, ADDITIVE, MULTIPLY), `ScaleMode`, `TextAlign`, `Topology`, `ShaderStage`, `Filter`, `Wrap`, `sampler_index(filter, wrap)`, `WHITE_TEXTURE`, `MISSING_TEXTURE` |
+| Enums and constants | `TextureFormat` (RGBA8_SRGB, RGBA8, RGBA16F, RGBA32F, R32F), `BlendMode` (NONE, ALPHA, PREMULTIPLIED, ADDITIVE, MULTIPLY), `ScaleMode` (FIT, INTEGER, STRETCH, DLSS), `ReflexMode` (OFF, LOW_LATENCY, BOOST), `DlssQuality` (ULTRA_PERFORMANCE, PERFORMANCE, BALANCED, QUALITY, DLAA), `TextAlign`, `Topology`, `ShaderStage`, `Filter`, `Wrap`, `sampler_index(filter, wrap)`, `WHITE_TEXTURE`, `MISSING_TEXTURE` |
 
 Type stubs (`_core.pyi`) are generated at build time, so editors and mypy see the whole API.
 | `Window` (M4) | `keyboard`, `mouse`, `gamepad(i)`, `gamepads`, `events`, `gamepad_deadzone`, `focused`, `cursor_mode`, `clipboard`, `cancel_close()`, `inject_key/text/mouse_button/mouse_move/scroll/focus`, `set_virtual_gamepad`, `clear_virtual_gamepad` |
@@ -455,6 +531,11 @@ Only one `Renderer` can exist at a time for now.
 | `PYVKGAME_DEVICE=<index or name>` | Choose the GPU (same as `Renderer(device=...)`) |
 | `PYVKGAME_GLFW_PLATFORM=x11/wayland/win32` | Force the GLFW platform backend |
 | `PYVKGAME_CACHE_DIR=<folder>` | Shader/pipeline cache location (default: `%LOCALAPPDATA%\pyvkgame\cache` or `~/.cache/pyvkgame`) |
+| `PYVKGAME_STREAMLINE_SDK=<folder>` | Build time: the Streamline SDK (holds `include/sl.h` and `bin/x64`). Unset: the module is a stub |
+| `PYVKGAME_STREAMLINE_DIR=<folder>` | Run time: folder of the Streamline DLLs (overrides the package and SDK folders) |
+| `PYVKGAME_STREAMLINE_VERBOSE=1` | Print every Streamline log line (default: warnings and errors) |
+| `PYVKGAME_STREAMLINE_LOGS=<folder>` | Let Streamline write its log files there |
+| `PYVKGAME_STREAMLINE_PROJECT_ID=<guid>` | Project id given to NGX (default: PyVkGame's own) |
 
 ## Build and install
 
@@ -481,6 +562,20 @@ desktop. Some compositors running in a VM without 3D acceleration can crash when
 windows switch modes. The script starts Xvfb with `-noreset`. Without it, Xvfb resets when
 its last client disconnects, and the next test's window can fail with "Failed to open
 display".
+
+**With NVIDIA Streamline (Windows):** extract the SDK release zip
+(`streamline-sdk-v2.14.16.zip` from <https://github.com/NVIDIA-RTX/Streamline/releases>)
+somewhere, then build with `PYVKGAME_STREAMLINE_SDK` pointing at it:
+
+```bat
+set PYVKGAME_STREAMLINE_SDK=A:\AppData\Streamline\2.14.16
+pip install ".[dev]"
+python -c "import pyvkgame; print(pyvkgame.streamline.info())"
+```
+
+CMake reports `NVIDIA Streamline SDK found in ...`. The option `-DPYVKGAME_STREAMLINE=OFF`
+builds the stub even when the variable is set. The DLLs are not copied into the package;
+at run time they are loaded from the SDK's `bin\x64` (or `PYVKGAME_STREAMLINE_DIR`).
 
 A Debug build of the Python package (validation on by default):
 `pip install . -Ccmake.build-type=Debug`
@@ -524,10 +619,11 @@ Native core modules:
 | `render2d/scaling` | Logical size → window viewport (fit / integer / stretch), coordinate mapping |
 | `render2d/sprite_batch` | 64-byte sprite records, per-frame instance buffers |
 | `render2d/font` | FreeType faces, on-demand glyph atlas, kerning, wrapping, alignment |
+| `streamline/streamline` | Optional NVIDIA Streamline bridge (stub without the SDK): runtime lookup and DLL version checks, `slInit` and the interposer's `vkGetInstanceProcAddr`, Reflex options/sleep/markers/reports, DLSS options, tagging and evaluation |
 | `raytracing/ray_tracing` | Bottom-level (triangles) and top-level (instances) acceleration structures, per-frame instance uploads, shared scratch buffer, builds recorded before the frame's passes |
-| `frame/renderer` | Frames in flight (2). Each frame records uploads and acceleration structure builds, then every command in submission order: passes per target (sprite runs, custom draws, effects) and compute dispatches, with automatic barriers. Then the post-effect chain, the present pass that scales the result into the window, and optional capture. Also swapchain rebuilds, reloadable pipeline recipes and debug labels. |
+| `frame/renderer` | Frames in flight (2). Each frame records uploads and acceleration structure builds, then every command in submission order: passes per target (sprite runs, custom draws, effects) and compute dispatches, with automatic barriers. Then the post-effect chain, DLSS (motion vectors + evaluation) when the scale mode asks for it, the present pass that scales the result into the window, and optional capture. Reflex latency markers surround the loop. Also swapchain rebuilds, reloadable pipeline recipes and debug labels. |
 
-Built-in shaders (`shaders/builtin/`: fullscreen triangle, sprites, present pass) are
+Built-in shaders (`shaders/builtin/`: fullscreen triangle, sprites, present pass, DLSS motion vectors) are
 compiled to SPIR-V at build time and embedded, along with `shaders/include/pyvkgame.glsl` and `pyvkgame_rt.glsl`.
 
 ## Roadmap
@@ -540,12 +636,24 @@ compiled to SPIR-V at build time and embedded, along with `shaders/include/pyvkg
 | M3 ✅ | 2D renderer: sprite batch, atlas, text, render targets, logical resolution |
 | M4 ✅ | Input (gamepad, text, action map), app loop |
 | M5 ✅ | Effects and post chain, compute with storage textures in submission order, hot reload, Slang and HLSL plugins |
-| M6 (in progress) | Ray queries ✅ (acceleration structures, 2D shadows and line of sight); DLSS (Streamline) next |
+| M6 ✅ | Ray queries (acceleration structures, 2D shadows and line of sight); optional NVIDIA Streamline module: Reflex + DLSS Super Resolution |
+| Later | Per-sprite motion vectors for DLSS; HUD drawn after upscaling; the audio library, then the game (Heritage of Alkya) |
 
 ## Known issues
 
 - GitHub Actions doesn't run at the moment (the account is locked for billing), so CI results are unavailable. Everything is tested locally.
 - Ray queries: triangle geometry only (no AABB/procedural primitives), scenes are fully rebuilt when their instances change (no refit), and scenes are reachable from GLSL only (`pyvkgame_rt.glsl`): Slang and HLSL have no tested way yet to turn a `uint64_t` address into an acceleration structure. Tested on an RTX 5060 Ti; GPUs without ray queries (llvmpipe in the Linux VM) skip those tests.
+- Streamline (Reflex, DLSS) is Windows only, and tested on an RTX 5060 Ti (driver 610.88) with Streamline 2.14.16.
+  - DLSS motion vectors only know the camera. Anything that moves on its own (sprites,
+    particles), or stays put on screen while the camera moves (a HUD drawn on the canvas),
+    gets wrong motion vectors and can ghost or smear. Per-sprite velocity and a HUD pass
+    after upscaling are planned.
+  - DLSS runs after the post-effect chain (effects run at canvas resolution), and only
+    upscales: when the viewport is smaller than the canvas, the frame is drawn like `FIT`.
+  - The interposer prints a line on stdout for every `sl.*.dll` it verifies
+    (`File '...' is signed by NVIDIA ...`); this comes from Streamline itself. A runtime
+    folder with only the needed DLLs keeps it short.
+  - `slInit` plus the first DLSS evaluation take about a second.
 - Gamepads have only been tested through virtual pads so far; real controllers still need a check on hardware.
 - Slang and HLSL pass the end-to-end check with the real `slangc` and `dxc` from the Vulkan SDK on Windows (RTX 5060 Ti). Compilers drop unused push constant members, and may fold away whole expressions (`x * 0.0`), so a member the shader no longer reads can't be set by name, including after a hot reload.
 - Sync is deliberately coarse: there's a full memory barrier around each dispatch. It is correct, but not as tight as per-resource tracking. There is no reordering or culling of passes yet: commands run in the order you submit them.

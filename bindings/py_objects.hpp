@@ -129,6 +129,9 @@ struct PyShader {
 void bind_renderer_2d(nb::class_<pvk::Renderer>& cls);
 void bind_effects(nb::module_& m, nb::class_<pvk::Renderer>& cls);
 void bind_raytracing(nb::module_& m, nb::class_<pvk::Renderer>& cls);
+void bind_streamline(nb::module_& m, nb::class_<pvk::Renderer>& cls);
+/// Enums used as Renderer() defaults: registered before the Renderer class.
+void bind_streamline_types(nb::module_& m);
 void prepare_post_effects(pvk::Renderer& r);
 std::shared_ptr<pvk::ShaderModule> resolve_shader(pvk::Renderer& r, nb::handle obj,
                                                   pvk::ShaderStage expected);

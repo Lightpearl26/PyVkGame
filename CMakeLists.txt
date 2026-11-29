@@ -13,6 +13,11 @@ endif()
 
 option(PYVKGAME_BUILD_PYTHON "Build the nanobind Python extension" OFF)
 option(PYVKGAME_BUILD_TESTS "Build the Catch2 C++ tests" OFF)
+# Optional NVIDIA Streamline module (Reflex + DLSS Super Resolution), Windows only. Without the
+# SDK the module still compiles as a stub and reports itself unavailable at run time.
+option(PYVKGAME_STREAMLINE "Use the NVIDIA Streamline SDK when PYVKGAME_STREAMLINE_SDK is set" ON)
+set(PYVKGAME_STREAMLINE_SDK "$ENV{PYVKGAME_STREAMLINE_SDK}" CACHE PATH
+    "NVIDIA Streamline SDK folder (holds include/sl.h and bin/x64)")
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Debug CACHE STRING "Build type" FORCE)
@@ -66,6 +71,7 @@ pvk_embed_shader(${CMAKE_CURRENT_SOURCE_DIR}/shaders/builtin/fullscreen.vert kFu
 pvk_embed_shader(${CMAKE_CURRENT_SOURCE_DIR}/shaders/builtin/sprite.vert kSpriteVertSpirv sprite_vert.hpp)
 pvk_embed_shader(${CMAKE_CURRENT_SOURCE_DIR}/shaders/builtin/sprite.frag kSpriteFragSpirv sprite_frag.hpp)
 pvk_embed_shader(${CMAKE_CURRENT_SOURCE_DIR}/shaders/builtin/present.frag kPresentFragSpirv present_frag.hpp)
+pvk_embed_shader(${CMAKE_CURRENT_SOURCE_DIR}/shaders/builtin/dlss_motion.comp kDlssMotionCompSpirv dlss_motion_comp.hpp)
 add_custom_target(pyvkgame_embedded DEPENDS ${PVK_EMBEDDED_HEADERS})
 
 # ---------------------------------------------------------------- third-party units
@@ -105,6 +111,7 @@ add_library(pyvkgame_core STATIC
   src/frame/swapchain.cpp
   src/frame/renderer.cpp
   src/raytracing/ray_tracing.cpp
+  src/streamline/streamline.cpp
   ${volk_SOURCE_DIR}/volk.c
 )
 add_dependencies(pyvkgame_core pyvkgame_embedded)
@@ -121,6 +128,24 @@ target_compile_definitions(pyvkgame_core
           PYVKGAME_VERSION="${PROJECT_VERSION}"
           $<$<CONFIG:Debug>:PYVKGAME_DEBUG=1>
 )
+set(PYVKGAME_HAS_STREAMLINE OFF)
+if(WIN32 AND PYVKGAME_STREAMLINE AND PYVKGAME_STREAMLINE_SDK)
+  file(TO_CMAKE_PATH "${PYVKGAME_STREAMLINE_SDK}" _pvk_sl_sdk)
+  if(EXISTS "${_pvk_sl_sdk}/include/sl.h")
+    set(PYVKGAME_HAS_STREAMLINE ON)
+    target_include_directories(pyvkgame_core SYSTEM PRIVATE "${_pvk_sl_sdk}/include")
+    target_link_libraries(pyvkgame_core PRIVATE version)  # DLL version checks
+    target_compile_definitions(pyvkgame_core PRIVATE PYVKGAME_HAS_STREAMLINE=1
+      PYVKGAME_STREAMLINE_DEFAULT_DIR="${_pvk_sl_sdk}/bin/x64")
+    message(STATUS "PyVkGame: NVIDIA Streamline SDK found in ${_pvk_sl_sdk}")
+  else()
+    message(WARNING "PyVkGame: no include/sl.h in PYVKGAME_STREAMLINE_SDK=${_pvk_sl_sdk}; "
+                    "building without Streamline")
+  endif()
+endif()
+if(NOT PYVKGAME_HAS_STREAMLINE)
+  target_compile_definitions(pyvkgame_core PRIVATE PYVKGAME_HAS_STREAMLINE=0)
+endif()
 if(MSVC)
   target_compile_options(pyvkgame_core PRIVATE /W4 /permissive-)
   target_compile_definitions(pyvkgame_core PRIVATE _CRT_SECURE_NO_WARNINGS)  # std::getenv
@@ -139,7 +164,8 @@ if(PYVKGAME_BUILD_PYTHON)
   find_package(nanobind CONFIG REQUIRED)
 
   nanobind_add_module(_core STABLE_ABI NB_STATIC
-    bindings/module.cpp bindings/bind_core.cpp bindings/bind_resources.cpp bindings/bind_renderer.cpp bindings/bind_2d.cpp bindings/bind_input.cpp bindings/bind_effects.cpp bindings/bind_raytracing.cpp)
+    bindings/module.cpp bindings/bind_core.cpp bindings/bind_resources.cpp bindings/bind_renderer.cpp bindings/bind_2d.cpp bindings/bind_input.cpp bindings/bind_effects.cpp bindings/bind_raytracing.cpp
+    bindings/bind_streamline.cpp)
   target_link_libraries(_core PRIVATE pyvkgame_core)
   install(TARGETS _core LIBRARY DESTINATION pyvkgame)
 

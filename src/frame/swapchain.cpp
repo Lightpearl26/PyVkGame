@@ -62,6 +62,14 @@ Swapchain::~Swapchain() {
     if (swapchain_ != VK_NULL_HANDLE) vkDestroySwapchainKHR(context_.device(), swapchain_, nullptr);
 }
 
+bool Swapchain::surface_has_area() const {
+    VkSurfaceCapabilitiesKHR caps{};
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(context_.physical_device(), context_.surface(),
+                                                  &caps) != VK_SUCCESS)
+        return false;
+    return caps.currentExtent.width != 0 && caps.currentExtent.height != 0;
+}
+
 void Swapchain::recreate(std::uint32_t fb_width, std::uint32_t fb_height, bool vsync) {
     destroy_views();
     VkSwapchainKHR old = swapchain_;

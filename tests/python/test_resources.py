@@ -31,7 +31,7 @@ NEAREST = pv.sampler_index(pv.Filter.NEAREST, pv.Wrap.CLAMP)
 
 @pytest.fixture
 def window():
-    win = pv.Window("pytest-m2", 64, 32)
+    win = pv.Window("pytest-m2", 64, 32, decorated=False)
     yield win
 
 
@@ -39,8 +39,9 @@ def window():
 def renderer(window, tmp_path):
     r = pv.Renderer(window, vsync=False, validation=True, cache_dir=tmp_path / "cache")
     yield r
-    assert r.validation_errors == 0
-    r.close()
+    errors = r.validation_errors
+    r.close()  # close first so a failure here cannot leak into the next test
+    assert errors == 0
 
 
 @pytest.fixture

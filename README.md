@@ -122,7 +122,7 @@ interpolation. Configure it with class attributes or keyword arguments:
 
 | Option | Default | Meaning |
 |--------|---------|---------|
-| `title`, `size`, `mode`, `resizable` | "PyVkGame", (1280, 720), WINDOWED, True | window |
+| `title`, `size`, `mode`, `resizable`, `decorated` | "PyVkGame", (1280, 720), WINDOWED, True, True | window |
 | `logical_size`, `scale_mode`, `scale_filter`, `clear_color` | None, FIT, LINEAR, dark blue | canvas |
 | `vsync`, `validation` | True, None | renderer |
 | `fixed_dt` | 1/60 | update rate (`None`: one update per frame with the real dt) |
@@ -280,10 +280,15 @@ ends end to end on your machine. It compiles, runs and hot-reloads a fragment ef
 compute shader in each language. Install the Vulkan SDK, which ships `slangc` and `dxc`, or put
 those tools on PATH, or set `PYVKGAME_SLANGC` / `PYVKGAME_DXC`, then call
 `pyvkgame.compilers.enable(renderer)`. Files named `x.frag.slang` or `x.comp.hlsl` then load
-like GLSL ones. Include `pyvkgame.slang` / `pyvkgame.hlsl` for the bindless arrays; they
+like GLSL ones. Tested with the `slangc` and `dxc` shipped in the Vulkan SDK. Include `pyvkgame.slang` / `pyvkgame.hlsl` for the bindless arrays; they
 ship in the package. Any other front end can be plugged in with
 `renderer.register_compiler(".ext", compile)`, where `compile(path, stage, defines)` returns
 SPIR-V bytes.
+
+**Validation counters.** `renderer.validation_errors` / `validation_warnings` count only
+validation and performance messages. Loader messages (for example a stale manifest left by an
+overlay or capture tool) are still printed, tagged `loader error` / `loader warning`, but
+not counted.
 
 **Debug labels.** `with renderer.debug_group("map"): ...` labels the GPU work inside it, and
 the label shows up in RenderDoc, Nsight and validation messages. `renderer.frame_stats`
@@ -351,7 +356,7 @@ default), interleaved with sprites in submission order.
 
 | Object | Members |
 |--------|---------|
-| `Window(title, width, height, mode, resizable, visible)` | `poll_events()`, `should_close`, `close()`, `size`, `framebuffer_size`, `content_scale`, `minimized`, `mode` (rw), `title` (rw), `show()`, `hide()`, `is_key_down(key)` |
+| `Window(title, width, height, mode, resizable, visible, decorated)` | `poll_events()`, `should_close`, `close()`, `size`, `framebuffer_size`, `content_scale`, `minimized`, `mode` (rw), `title` (rw), `show()`, `hide()`, `is_key_down(key)` |
 | `WindowMode` | `WINDOWED`, `BORDERLESS` (desktop resolution, no mode change), `FULLSCREEN` (exclusive) |
 | `Renderer(window, vsync, validation, device, app_name, cache_dir, logical_size, scale_mode, scale_filter)` | `begin_frame()`, `end_frame()`, `clear_color` (rw), `vsync` (rw), `swapchain_size`, `present_mode`, `swapchain_image_count`, `frame_count`, `swapchain_rebuilds`, `device`, `validation_enabled`, `validation_errors`, `validation_warnings`, `close()`, context manager |
 | `Renderer` (M2) | `create_texture(pixels \| width, height, srgb)`, `load_texture(path, srgb)`, `create_buffer(size)`, `load_shader(path, stage, defines)`, `compile_shader(source, stage, name, defines)`, `create_pipeline(fragment, vertex, blend, topology, name)`, `create_compute_pipeline(shader)`, `draw(pipeline, vertex_count, instance_count, first_vertex, push)`, `dispatch(pipeline, x, y, z, push)`, `end_frame(capture)`, `wait_idle()`, `texture_count`, `buffer_count`, `pipeline_count`, `max_textures`, `pending_deletions`, `shader_cache_hits`, `shader_compilations`, `cache_dir` |
@@ -405,7 +410,9 @@ pytest                         # window tests are skipped
 tools/test_gui.sh              # full suite, including window tests
 ```
 
-On Windows, `tools\test_gui.bat` runs the full suite (windows open on the desktop).
+On Windows, `tools\test_gui.bat` runs the full suite (windows open on the desktop). Windows
+won't make a decorated window narrower than about 120 px, so the small test windows use
+`decorated=False`. Gamepad tests ignore real controllers plugged into the machine.
 
 **Full machine check:** `python tools/run_checks.py` runs the Vulkan report, the whole test
 suite, the Slang/HLSL check and the 1080p benchmark. It writes everything to
@@ -483,7 +490,7 @@ compiled to SPIR-V at build time and embedded, along with `shaders/include/pyvkg
 
 - GitHub Actions doesn't run at the moment (the account is locked for billing), so CI results are unavailable. Everything is tested locally.
 - Gamepads have only been tested through virtual pads so far; real controllers still need a check on hardware.
-- The Slang/HLSL plumbing is tested with a stand-in compiler, not yet with real `slangc`/`dxc`. The include files `pyvkgame.slang` and `pyvkgame.hlsl` are untested.
+- Slang and HLSL pass the end-to-end check with the real `slangc` and `dxc` from the Vulkan SDK on Windows (RTX 5060 Ti). Compilers drop unused push constant members, and may fold away whole expressions (`x * 0.0`), so a member the shader no longer reads can't be set by name, including after a hot reload.
 - Sync is deliberately coarse: there's a full memory barrier around each dispatch. It is correct, but not as tight as per-resource tracking. There is no reordering or culling of passes yet: commands run in the order you submit them.
 
 - Only one `Renderer` per process for now.

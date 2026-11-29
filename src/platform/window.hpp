@@ -33,6 +33,7 @@ struct WindowConfig {
     WindowMode mode = WindowMode::Windowed;
     bool resizable = true;
     bool visible = true;
+    bool decorated = true;  ///< title bar and borders (Windows also imposes a minimum width)
 };
 
 /// A GLFW window. Owns GLFW initialisation (reference counted across windows).

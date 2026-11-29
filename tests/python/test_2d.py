@@ -25,7 +25,7 @@ RED, GREEN, BLUE, WHITE = (255, 0, 0, 255), (0, 255, 0, 255), (0, 0, 255, 255), 
 
 @pytest.fixture
 def window():
-    return pv.Window("pytest-2d", 64, 64)
+    return pv.Window("pytest-2d", 64, 64, decorated=False)
 
 
 @pytest.fixture
@@ -33,8 +33,9 @@ def renderer(window):
     r = pv.Renderer(window, vsync=False, validation=True, cache_dir="")
     r.clear_color = (0, 0, 0)
     yield r
-    assert r.validation_errors == 0
-    r.close()
+    errors = r.validation_errors
+    r.close()  # close first so a failure here cannot leak into the next test
+    assert errors == 0
 
 
 def capture(window, renderer, draw):

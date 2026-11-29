@@ -6,6 +6,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+if(MSVC)
+  # Sources are UTF-8 without BOM; MSVC would otherwise read them in the ANSI code page.
+  add_compile_options(/utf-8)
+endif()
 
 option(PYVKGAME_BUILD_PYTHON "Build the nanobind Python extension" OFF)
 option(PYVKGAME_BUILD_TESTS "Build the Catch2 C++ tests" OFF)
@@ -117,6 +121,7 @@ target_compile_definitions(pyvkgame_core
 )
 if(MSVC)
   target_compile_options(pyvkgame_core PRIVATE /W4 /permissive-)
+  target_compile_definitions(pyvkgame_core PRIVATE _CRT_SECURE_NO_WARNINGS)  # std::getenv
 else()
   target_compile_options(pyvkgame_core PRIVATE -Wall -Wextra -Wpedantic
     $<$<COMPILE_LANGUAGE:C>:-Wno-pedantic>)

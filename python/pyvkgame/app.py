@@ -34,6 +34,7 @@ class App:
     size: tuple[int, int] = (1280, 720)
     mode: WindowMode = WindowMode.WINDOWED
     resizable: bool = True
+    decorated: bool = True
     logical_size: tuple[int, int] | None = None
     scale_mode: ScaleMode = ScaleMode.FIT
     scale_filter: Filter = Filter.LINEAR
@@ -50,7 +51,12 @@ class App:
                 raise TypeError(f"unknown App option {name!r}")
             setattr(self, name, value)
         self.window = Window(
-            self.title, self.size[0], self.size[1], mode=self.mode, resizable=self.resizable
+            self.title,
+            self.size[0],
+            self.size[1],
+            mode=self.mode,
+            resizable=self.resizable,
+            decorated=self.decorated,
         )
         self.renderer = Renderer(
             self.window,

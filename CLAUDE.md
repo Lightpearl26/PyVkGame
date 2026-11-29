@@ -57,36 +57,23 @@
 
 ## État actuel
 - **VM Linux** (llvmpipe, sans vrai GPU) : M5 compile sans avertissement, 43 tests Catch2 et 85 tests pytest passent, ruff et mypy propres, 0 erreur de validation.
-- **Windows** (RTX 5060 Ti, pilote NVIDIA 610.88, Vulkan 1.4.341, Python 3.13.3) :
-  - M4 compile et `pyvkgame.info` montre que la carte satisfait le minimum requis, ray tracing compris.
-  - M5 échouait (erreur MSVC C2440 dans `bind_effects.cpp`). C'est corrigé dans `3f62c2e`, **mais le build n'a pas encore été vérifié sous Windows.**
-  - `Validation layer: no` : le Vulkan SDK n'est pas installé ou pas visible. Il fournit les couches de validation, `dxc` et `slangc`.
-
-## À faire sur Windows tout de suite
-Dans **« Developer Command Prompt for VS 2022 »** (cmd), à la racine de PyVkGame :
-```bat
-.venv\Scripts\activate.bat
-git pull
-rmdir /s /q build
-pip install -v ".[dev]" > build.log 2>&1
-findstr /i /n "error failed" build.log
-python -m pyvkgame.info
-python tools\run_checks.py
-```
-- La ligne `Performing Test CMAKE_HAVE_LIBC_PTHREAD failed` est normale sous Windows.
-- Le projet n'a été compilé avec MSVC qu'une fois : d'autres erreurs MSVC sont possibles. Écueil déjà rencontré : convertir un accesseur nanobind (`obj.attr(...)`, `dict[...]`) directement en `nb::list` ou en type de retour déduit. Il faut passer par un `nb::object` explicite, puis `nb::cast<nb::list>`.
-- Installer le **Vulkan SDK** (https://vulkan.lunarg.com/sdk/home#windows), rouvrir le terminal, puis vérifier que `pyvkgame.info` affiche `Validation layer: yes`.
+- **Windows** (RTX 5060 Ti, pilote NVIDIA 610.88, Vulkan 1.4.341, Python 3.13.3, Build Tools VS 2026 v18, Vulkan SDK dans `A:\AppData\Vulkan`) : **tout vérifié le 2026-11-29.**
+  - Build MSVC sans avertissement ; Catch2 43/43 ; pytest 82 réussis + 3 ignorés ; ruff et mypy propres ; validation : 0 erreur.
+  - **Slang et HLSL passent le test de bout en bout** avec les vrais `slangc` et `dxc` du SDK.
+  - Bench 1080p : environ 1660 FPS, 0,08 ms Python, 0,15 ms d'envoi, 6090 sprites en 2 draw calls.
+  - Corrections pour Windows :
+    - `/utf-8` pour MSVC ;
+    - les messages du chargeur Vulkan (couches implicites d'outils comme Medal ou Overwolf) ne comptent plus comme erreurs de validation ;
+    - `Window(decorated=...)` et `App.decorated`, car Windows impose environ 120 px de largeur minimale aux fenêtres décorées ;
+    - les tests ignorent les vraies manettes ;
+    - les fixtures ferment le Renderer avant leur `assert`.
+- Compiler hors « Developer Command Prompt » : appeler d'abord `A:\Applications\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat`. Un terminal ouvert avant l'installation du SDK ne voit pas `VULKAN_SDK`.
+- Écueil MSVC déjà rencontré : convertir un accesseur nanobind (`obj.attr(...)`, `dict[...]`) directement en `nb::list` ou en type de retour déduit. Il faut passer par un `nb::object` explicite, puis `nb::cast<nb::list>`.
 
 ## Vérifications en attente
-1. Le build M5 sous MSVC.
-2. Le rapport `run_checks.py` sur vrai GPU : pytest, benchmark 1080p (FPS, temps Python, temps d'envoi), `bench.png`.
-3. **Slang et HLSL** : jamais compilés pour de vrai. La mécanique n'a été testée qu'avec un faux compilateur. Points fragiles :
-   - `[[vk::image_format("unknown")]]` côté HLSL ;
-   - `[[vk::push_constant]] ConstantBuffer<Params>` et `-default-image-format-unknown` côté Slang ;
-   - les noms de membres de push constants produits par chaque compilateur.
-4. Une vraie manette (`examples\square.py`) : seules des manettes virtuelles ont été testées.
-5. F11 puis retour en fenêtré (`examples\clear_color.py`) : sous X11/GNOME, la fenêtre revenait 37 px trop courte. À revérifier sous Windows.
-6. Le rechargement à chaud en conditions réelles (`examples\effects.py` en modifiant `examples\shaders\crt.frag`).
+1. Une vraie manette (`examples\square.py`) : une manette est branchée sur le PC Windows, mais seul le test automatique (qui l'ignore) a tourné.
+2. F11 puis retour en fenêtré (`examples\clear_color.py`) : sous X11/GNOME, la fenêtre revenait 37 px trop courte. À revérifier sous Windows.
+3. Le rechargement à chaud en conditions réelles (`examples\effects.py` en modifiant `examples\shaders\crt.frag`).
 
 ## Feuille de route
 - **M6 (suivant)** : extras RTX.

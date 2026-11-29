@@ -138,16 +138,21 @@ ValidationStats Context::validation_stats() const noexcept {
 void Context::wait_idle() const { check(vkDeviceWaitIdle(device_), "vkDeviceWaitIdle"); }
 
 VKAPI_ATTR VkBool32 VKAPI_CALL Context::on_debug_message(
-    VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT,
+    VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT types,
     const VkDebugUtilsMessengerCallbackDataEXT* data, void* user) {
     auto* self = static_cast<Context*>(user);
+    // Only validation/performance messages count. "General" messages come from the loader
+    // and third-party implicit layers (overlays, capture tools, e.g. a stale layer manifest)
+    // and say nothing about this application's API usage.
+    const bool counted = (types & (VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
+                                   VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT)) != 0;
     const char* level = "info";
     if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) {
-        level = "error";
-        ++self->validation_errors_;
+        level = counted ? "error" : "loader error";
+        if (counted) ++self->validation_errors_;
     } else if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) {
-        level = "warning";
-        ++self->validation_warnings_;
+        level = counted ? "warning" : "loader warning";
+        if (counted) ++self->validation_warnings_;
     }
     std::fprintf(stderr, "[pyvkgame][vulkan %s] %s\n", level, data->pMessage);
     return VK_FALSE;

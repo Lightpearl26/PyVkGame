@@ -8,14 +8,23 @@ pytestmark = pytest.mark.gui
 
 @pytest.fixture
 def window():
-    return pv.Window("pytest-input", 64, 64)
+    return pv.Window("pytest-input", 64, 64, decorated=False)
 
 
 IGNORED = {EventType.FOCUS, EventType.RESIZE, EventType.MOUSE_MOVE}  # sent by the X server
 
 
+GAMEPAD_EVENTS = {EventType.GAMEPAD_CONNECTED, EventType.GAMEPAD_DISCONNECTED}
+
+
 def event_types(window):
-    return [e.type for e in window.events if e.type not in IGNORED]
+    # A real controller plugged into the test machine sends its own connect event: skip it.
+    real = {p.index for p in window.gamepads if not p.virtual}
+    return [
+        e.type
+        for e in window.events
+        if e.type not in IGNORED and not (e.type in GAMEPAD_EVENTS and e.gamepad in real)
+    ]
 
 
 def step(window, actions=None, dt=1 / 60):
@@ -115,7 +124,7 @@ def test_close_and_cancel(window):
 
 
 def test_virtual_gamepad(window):
-    assert window.gamepads == []
+    assert [p for p in window.gamepads if p.virtual] == []
     window.set_virtual_gamepad(2, buttons=[GamepadButton.A], axes=[0.1, 0.0, 1.0, 0.0, 1.0, 0.0])
     window.poll_events()
     assert event_types(window) == [EventType.GAMEPAD_CONNECTED]
@@ -126,7 +135,7 @@ def test_virtual_gamepad(window):
     assert pad.right_stick == pytest.approx((1.0, 0.0))
     assert pad.axis(GamepadAxis.LEFT_TRIGGER) == pytest.approx(1.0)
     assert pad.axis(GamepadAxis.RIGHT_TRIGGER) == pytest.approx(0.0)
-    assert [p.index for p in window.gamepads] == [2]
+    assert [p.index for p in window.gamepads if p.virtual] == [2]
     window.poll_events()
     assert not pad.pressed(GamepadButton.A)
     window.clear_virtual_gamepad(2)
@@ -240,6 +249,7 @@ class FakeClock:
 
 class Counter(pv.App):
     size = (64, 64)
+    decorated = False  # Windows widens small decorated windows
     vsync = False
 
     def setup(self):

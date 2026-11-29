@@ -253,19 +253,22 @@ def main() -> None:
             submit_start = time.perf_counter()
             last_frame = bool(args.frames) and renderer.frame_count + 1 >= args.frames
             pixels = renderer.end_frame(capture=bool(args.screenshot) and last_frame)
-            if pixels is not None:
+            done = time.perf_counter()
+            if pixels is None:  # the capture frame waits for the GPU: keep it out of the stats
+                cpu_ms = 0.9 * cpu_ms + 0.1 * (submit_start - cpu_start) * 1000
+                submit_ms = 0.9 * submit_ms + 0.1 * (done - submit_start) * 1000
+            else:
                 write_png(args.screenshot, pixels)
                 print(f"screenshot saved to {args.screenshot}")
-            done = time.perf_counter()
-            cpu_ms = 0.9 * cpu_ms + 0.1 * (submit_start - cpu_start) * 1000
-            submit_ms = 0.9 * submit_ms + 0.1 * (done - submit_start) * 1000
 
             frames_since += 1
             if now - report_t >= 1.0:
                 fps, frames_since, report_t = frames_since / (now - report_t), 0, now
             if args.frames and renderer.frame_count >= args.frames:
+                # Average over the whole run: short runs may end before the first 1 s report.
+                avg_fps = renderer.frame_count / max(done - start, 1e-9)
                 print(
-                    f"{renderer.frame_count} frames | FPS {fps:.0f} | Python {cpu_ms:.2f} ms | "
+                    f"{renderer.frame_count} frames | FPS {avg_fps:.0f} | Python {cpu_ms:.2f} ms | "
                     f"submit {submit_ms:.2f} ms | {stats}"
                 )
                 window.close()

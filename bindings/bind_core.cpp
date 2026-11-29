@@ -60,7 +60,7 @@ void bind_window(nb::module_& m) {
     window.def(
             "__init__",
             [](pvk::Window* self, std::string title, int width, int height, pvk::WindowMode mode,
-               bool resizable, bool visible) {
+               bool resizable, bool visible, bool decorated) {
                 pvk::WindowConfig config;
                 config.title = std::move(title);
                 config.width = width;
@@ -68,10 +68,12 @@ void bind_window(nb::module_& m) {
                 config.mode = mode;
                 config.resizable = resizable;
                 config.visible = visible;
+                config.decorated = decorated;
                 new (self) pvk::Window(config);
             },
             "title"_a = "PyVkGame", "width"_a = 1280, "height"_a = 720,
-            "mode"_a = pvk::WindowMode::Windowed, "resizable"_a = true, "visible"_a = true)
+            "mode"_a = pvk::WindowMode::Windowed, "resizable"_a = true, "visible"_a = true,
+            "decorated"_a = true)
         .def_prop_ro("should_close", &pvk::Window::should_close,
                      "True once the user asked to close the window (or close() was called).")
         .def("close", [](pvk::Window& w) { w.request_close(true); },

@@ -94,7 +94,11 @@ def frame(window, renderer, draw):
     window.poll_events()
     if not renderer.begin_frame():
         raise RuntimeError("could not start a frame (window minimised?)")
-    draw()
+    try:
+        draw()
+    except BaseException:
+        renderer.end_frame()  # never leave a frame open: later checks would fail too
+        raise
     return renderer.end_frame(capture=True)
 
 
@@ -143,9 +147,9 @@ def run_language(ext: str, tool: str, window, renderer, folder: Path, c: Checker
 
     def hot_reload():
         pipeline = renderer.create_pipeline(frag)
-        frag.write_text(
-            SHADERS[ext]["frag"].replace("* pc.tint", "* pc.tint * 0.0 + float4(0, 1, 0, 1)")
-        )
+        # Keep sampling pc.source: compilers fold "x * 0.0" and would strip the whole
+        # push constant block if the texture read became dead code.
+        frag.write_text(SHADERS[ext]["frag"].replace("* pc.tint", "* float4(0, 1, 0, 1)"))
         future = time.time() + 2
         os.utime(frag, (future, future))
         rebuilt = renderer.reload_shaders()

@@ -58,14 +58,14 @@ glsl_include_result_t* include_callback(void* ctx, const char* header, const cha
     auto* context = static_cast<IncludeContext*>(ctx);
     std::vector<std::filesystem::path> candidates;
     if (includer != nullptr && includer[0] != '\0' && std::strncmp(includer, "<", 1) != 0) {
-        candidates.push_back(std::filesystem::path(includer).parent_path() / header);
+        candidates.push_back(path_from_utf8(includer).parent_path() / header);
     }
     if (!context->root_dir.empty()) candidates.push_back(context->root_dir / header);
     for (const auto& candidate : candidates) {
         if (auto text = read_text(candidate)) {
             const auto resolved = std::filesystem::absolute(candidate).lexically_normal();
             context->included.push_back(resolved);
-            return make_result(resolved.string(), *text);
+            return make_result(utf8(resolved), *text);
         }
     }
     const auto& builtins = builtin_includes();

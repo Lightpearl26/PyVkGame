@@ -491,6 +491,10 @@ also counts `dispatches`.
 
 ### Textures, shaders and pipelines (M2)
 
+Every function that takes a file path (`load_texture`, `load_shader`, `create_pipeline`,
+`load_effect`, `load_font`, `cache_dir`) accepts a `str` or an `os.PathLike` with any Unicode
+characters: on Windows the path is decoded as UTF-8, not in the ANSI code page.
+
 ```python
 import numpy as np
 import pyvkgame as pv
@@ -715,6 +719,7 @@ compiled to SPIR-V at build time and embedded, along with `shaders/include/pyvkg
 | M5 ✅ | Effects and post chain, compute with storage textures in submission order, hot reload, Slang and HLSL plugins |
 | M6 ✅ | Ray queries (acceleration structures, 2D shadows and line of sight); optional NVIDIA Streamline module: Reflex + DLSS Super Resolution |
 | 0.3.0 ✅ | Depth targets, depth test/write/compare and culling for custom pipelines; sprites, shapes, text and effects in depth passes; `examples/diorama.py` |
+| 0.4.0 (in progress) | File paths with any Unicode characters on Windows |
 | Later | Per-sprite motion vectors for DLSS; HUD drawn after upscaling; the audio library, then the game (Heritage of Alkya) |
 
 ## Stress test results (Overload)

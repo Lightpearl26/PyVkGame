@@ -17,7 +17,7 @@ namespace {
 
 std::string read_file(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
-    if (!in) throw Error("Cannot open shader file: " + path.string());
+    if (!in) throw Error("Cannot open shader file: " + utf8(path));
     std::ostringstream ss;
     ss << in.rdbuf();
     return ss.str();
@@ -266,7 +266,7 @@ ShaderModule ShaderSystem::load_file(const std::filesystem::path& path,
     const std::string ext = path.extension().string();
     ShaderModule module;
     if (ext == ".spv") {
-        module = from_spirv(words_from_bytes(read_file(path), path.string()), path.string());
+        module = from_spirv(words_from_bytes(read_file(path), utf8(path)), utf8(path));
     } else if (auto it = external_.find(ext); it != external_.end()) {
         // Stage from the name (x.frag.slang / x.ps.hlsl) or the caller.
         std::optional<ShaderStage> resolved = stage ? stage : stage_from_path(path.stem());
@@ -277,27 +277,27 @@ ShaderModule ShaderSystem::load_file(const std::filesystem::path& path,
             else if (stem == ".cs") resolved = ShaderStage::Compute;
         }
         if (!resolved) {
-            throw Error("Cannot tell the shader stage of " + path.string() +
+            throw Error("Cannot tell the shader stage of " + utf8(path) +
                         " (name it x.frag" + ext + " / x.vert" + ext + " / x.comp" + ext +
                         ", or pass stage=...)");
         }
-        if (!std::filesystem::exists(path)) throw Error("Cannot open shader file: " + path.string());
-        module = from_spirv(it->second(absolute, *resolved, defines), path.string());
-        if (module.reflection.stage != *resolved) throw Error("Stage mismatch for " + path.string());
+        if (!std::filesystem::exists(path)) throw Error("Cannot open shader file: " + utf8(path));
+        module = from_spirv(it->second(absolute, *resolved, defines), utf8(path));
+        if (module.reflection.stage != *resolved) throw Error("Stage mismatch for " + utf8(path));
         ++compilations_;
     } else if (ext == ".hlsl" || ext == ".slang") {
         throw Error("No compiler for '" + ext + "' files: install " +
                     (ext == ".slang" ? std::string("slangc") : std::string("dxc")) +
                     " (Vulkan SDK) and call pyvkgame.compilers.enable(renderer), or set "
-                    "PYVKGAME_SLANGC / PYVKGAME_DXC: " + path.string());
+                    "PYVKGAME_SLANGC / PYVKGAME_DXC: " + utf8(path));
     } else {
         const auto resolved = stage ? stage : stage_from_path(path);
         if (!resolved) {
-            throw Error("Cannot tell the shader stage of " + path.string() +
+            throw Error("Cannot tell the shader stage of " + utf8(path) +
                         " (use .vert/.frag/.comp or pass stage=...)");
         }
         const std::string source = read_file(path);
-        module = compile_with(*glslang_, source, *resolved, path.string(), absolute.parent_path(),
+        module = compile_with(*glslang_, source, *resolved, utf8(path), absolute.parent_path(),
                               defines);
     }
     module.source_path = absolute;
@@ -341,7 +341,7 @@ ShaderModule ShaderSystem::compile_with(ShaderCompiler& compiler, const std::str
         std::error_code ec;
         if (std::filesystem::exists(cache_file, ec)) {
             try {
-                module.spirv = words_from_bytes(read_file(cache_file), cache_file.string());
+                module.spirv = words_from_bytes(read_file(cache_file), utf8(cache_file));
                 module.from_cache = true;
                 ++cache_hits_;
             } catch (const Error&) {
@@ -355,7 +355,7 @@ ShaderModule ShaderSystem::compile_with(ShaderCompiler& compiler, const std::str
         if (!cache_file.empty()) {
             std::error_code ec;
             std::filesystem::create_directories(cache_file.parent_path(), ec);
-            const auto tmp = cache_file.string() + ".tmp";
+            const auto tmp = std::filesystem::path(cache_file).concat(".tmp");
             {
                 std::ofstream out(tmp, std::ios::binary);
                 out.write(reinterpret_cast<const char*>(module.spirv.data()),

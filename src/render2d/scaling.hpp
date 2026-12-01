@@ -10,6 +10,7 @@ enum class ScaleMode : std::uint8_t {
     Integer,  ///< Largest whole-number scale (crisp pixel art); falls back to Fit when < 1.
     Stretch,  ///< Fill the window, ignoring the aspect ratio.
     Dlss,     ///< Like Fit, upscaled by NVIDIA DLSS when available (else a plain Fit).
+    Upscale,  ///< Like Fit, drawn by PyVkGame's edge-adaptive upscaler with sharpening.
 };
 
 /// Where the logical canvas lands in the framebuffer, in framebuffer pixels.

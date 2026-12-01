@@ -115,6 +115,9 @@ void bind_2d(nb::module_& m) {
         .value("FIT", pvk::ScaleMode::Fit, "Keep the aspect ratio, letterbox the rest.")
         .value("INTEGER", pvk::ScaleMode::Integer, "Whole-number scales only (crisp pixel art).")
         .value("STRETCH", pvk::ScaleMode::Stretch, "Fill the window, ignoring the aspect ratio.")
+        .value("UPSCALE", pvk::ScaleMode::Upscale,
+               "Like FIT, drawn by PyVkGame's edge-adaptive upscaler with sharpening (its own, "
+               "in the spirit of AMD FSR 1).")
         .value("DLSS", pvk::ScaleMode::Dlss,
                "Like FIT, upscaled by NVIDIA DLSS when available (Renderer(streamline=True)).");
 

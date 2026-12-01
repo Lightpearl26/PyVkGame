@@ -14,6 +14,7 @@
 #include "embedded/dlss_motion3d_comp.hpp"
 #include "embedded/fullscreen_vert.hpp"
 #include "embedded/present_frag.hpp"
+#include "embedded/upscale_frag.hpp"
 #include "embedded/sprite_frag.hpp"
 #include "embedded/sprite_vert.hpp"
 #include "frame/swapchain.hpp"
@@ -291,6 +292,12 @@ void Renderer::ensure_builtin_pipelines() {
         desc.blend = BlendMode::Alpha;
         present_alpha_pipeline_ =
             resources_->create_graphics_pipeline(desc, "<builtin>/present (ui layer)");
+        if (!upscale_pipeline_.is_null()) resources_->destroy_pipeline(upscale_pipeline_);
+        const ShaderModule up =
+            shaders_->from_spirv(words(kUpscaleFragSpirv), "<builtin>/upscale.frag");
+        desc.fragment = &up;
+        desc.blend = BlendMode::None;
+        upscale_pipeline_ = resources_->create_graphics_pipeline(desc, "<builtin>/upscale");
         present_format_ = swapchain_->format();
     }
 }
@@ -1269,8 +1276,12 @@ void Renderer::record_present(VkCommandBuffer cmd, VkImage image, VkImageView vi
         VkDescriptorSet set = resources_->descriptor_set();
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, resources_->pipeline_layout(),
                                 0, 1, &set, 0, nullptr);
+        // UPSCALE: the edge-adaptive upscaler when the canvas is enlarged (and DLSS did not
+        // already produce a window-sized image).
+        const bool upscale = scale_mode_ == ScaleMode::Upscale &&
+                             (v.width > canvas->width || v.height > canvas->height);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                          resources_->pipeline(present_pipeline_)->handle);
+                          resources_->pipeline(upscale ? upscale_pipeline_ : present_pipeline_)->handle);
         const std::uint32_t push[3] = {canvas->index, sampler_index(filter, Wrap::Clamp), 0};
         vkCmdPushConstants(cmd, resources_->pipeline_layout(), VK_SHADER_STAGE_ALL, 0, sizeof push,
                            push);

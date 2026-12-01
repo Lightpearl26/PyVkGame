@@ -335,6 +335,7 @@ as r:` closes it on exit).
 | `vsync` (rw) | Changing it rebuilds the swapchain. |
 | `present_mode -> str` | `"fifo"`, `"mailbox"`, `"immediate"`… |
 | `swapchain_size`, `swapchain_image_count`, `swapchain_rebuilds` | Swapchain details. |
+| `set_ui_layer(target)`, `ui_layer` | A render target drawn over the window after scaling and DLSS, alpha-blended (`None` removes it). The game clears it. |
 | `post_effects` (rw) | List of `Effect`s applied to the canvas, in order, at every `end_frame()`. `None` or `[]` clears it. |
 
 ### Resources
@@ -476,6 +477,9 @@ depth-stencil layout is used instead (same behaviour).
 | `dlss_render_size(quality) -> (int, int)` | Canvas size DLSS recommends for `quality` at the current window size. |
 | `dlss_reset()` | Drops the DLSS history on the next frame (scene cut, teleport). |
 | `motion_camera` (rw) | `Camera` used for DLSS motion vectors; `None`: the camera that drew the most sprites on the canvas this frame. |
+| `motion_view_proj` (rw) | `None` or a 4x4 view-projection (`clip = M @ (x, y, z, 1)`, depth 0..1) for 3D motion vectors, with `motion_depth`. Set it every frame. |
+| `motion_depth` (rw) | `None` or the depth target (canvas size) the scene was drawn with. |
+| `dlss_motion_source -> str` | `"view_proj"` or `"camera"`: what the last motion vectors came from. |
 
 ---
 
@@ -711,7 +715,7 @@ index), colour (packed int or any colour) and sampler.
 | Enum | Values |
 |------|--------|
 | `WindowMode` | `WINDOWED` (decorated window), `BORDERLESS` (fullscreen at the desktop resolution, no mode change; fast Alt+Tab), `FULLSCREEN` (exclusive; the monitor switches to the window size) |
-| `ScaleMode` | `FIT` (largest scale that keeps the aspect ratio, letterbox bars), `INTEGER` (whole scales only, crisp pixel art; falls back to `FIT` when the window is smaller than the canvas), `STRETCH` (fills the window, distorts), `DLSS` (like `FIT`, upscaled by DLSS when available) |
+| `ScaleMode` | `FIT` (largest scale that keeps the aspect ratio, letterbox bars), `INTEGER` (whole scales only, crisp pixel art; falls back to `FIT` when the window is smaller than the canvas), `STRETCH` (fills the window, distorts), `DLSS` (like `FIT`, upscaled by DLSS when available), `UPSCALE` (like `FIT`, PyVkGame's own edge-adaptive upscaler with sharpening) |
 | `Filter` | `NEAREST`, `LINEAR` |
 | `Wrap` | `CLAMP`, `REPEAT`, `MIRROR` |
 | `BlendMode` | `NONE` (overwrite), `ALPHA` (straight alpha, default), `PREMULTIPLIED` (colour already multiplied by alpha), `ADDITIVE` (adds light: glows, fire), `MULTIPLY` (darkens: shadows, tinted glass) |

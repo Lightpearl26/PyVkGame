@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(pyvkgame VERSION 0.3.0 LANGUAGES C CXX)
+project(pyvkgame VERSION 0.4.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -71,6 +71,7 @@ pvk_embed_shader(${CMAKE_CURRENT_SOURCE_DIR}/shaders/builtin/fullscreen.vert kFu
 pvk_embed_shader(${CMAKE_CURRENT_SOURCE_DIR}/shaders/builtin/sprite.vert kSpriteVertSpirv sprite_vert.hpp)
 pvk_embed_shader(${CMAKE_CURRENT_SOURCE_DIR}/shaders/builtin/sprite.frag kSpriteFragSpirv sprite_frag.hpp)
 pvk_embed_shader(${CMAKE_CURRENT_SOURCE_DIR}/shaders/builtin/present.frag kPresentFragSpirv present_frag.hpp)
+pvk_embed_shader(${CMAKE_CURRENT_SOURCE_DIR}/shaders/builtin/upscale.frag kUpscaleFragSpirv upscale_frag.hpp)
 pvk_embed_shader(${CMAKE_CURRENT_SOURCE_DIR}/shaders/builtin/dlss_motion.comp kDlssMotionCompSpirv dlss_motion_comp.hpp)
 pvk_embed_shader(${CMAKE_CURRENT_SOURCE_DIR}/shaders/builtin/dlss_motion3d.comp kDlssMotion3dCompSpirv dlss_motion3d_comp.hpp)
 add_custom_target(pyvkgame_embedded DEPENDS ${PVK_EMBEDDED_HEADERS})

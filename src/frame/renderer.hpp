@@ -371,7 +371,8 @@ private:
     // depth target; the depth ones neither test nor write depth) and the present pass.
     std::array<std::array<Handle, 5>, 2> sprite_pipelines_{};
     Handle present_pipeline_;
-    Handle present_alpha_pipeline_;  ///< the UI layer, alpha-blended over the scaled canvas
+    Handle present_alpha_pipeline_;
+    Handle upscale_pipeline_;  ///< ScaleMode::Upscale  ///< the UI layer, alpha-blended over the scaled canvas
     Handle ui_layer_;                ///< composited after scaling and DLSS (null = none)
     VkFormat present_format_ = VK_FORMAT_UNDEFINED;
 

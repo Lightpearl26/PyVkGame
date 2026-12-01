@@ -78,3 +78,39 @@ def test_ui_layer_rejects_plain_textures(window, tmp_path):
             r.set_ui_layer(r.create_texture(np.zeros((4, 4, 4), np.uint8)))
     finally:
         r.close()
+
+
+@pytest.fixture
+def big_window():
+    win = pv.Window("pytest-upscale", 640, 360, decorated=False, resizable=False)
+    yield win
+
+
+def edge_capture(window, tmp_path, mode, filt=pv.Filter.LINEAR):
+    r = make_renderer(window, tmp_path, logical_size=(160, 90), scale_mode=mode, scale_filter=filt)
+    try:
+        def draw():
+            r.draw_rect(0, 0, 81, 90, (64 / 255, 64 / 255, 64 / 255, 1))  # sRGB values
+            r.draw_rect(81, 0, 79, 90, (192 / 255, 192 / 255, 192 / 255, 1))
+            r.draw_rect(20, 30, 30, 1, (1, 1, 1, 1))  # a thin line
+        cap = frame(window, r, draw)
+        errors = r.validation_errors
+    finally:
+        r.close()
+    assert errors == 0
+    return cap[..., 0].astype(int)
+
+
+def test_upscale_mode(big_window, tmp_path):
+    assert pv.ScaleMode.UPSCALE != pv.ScaleMode.FIT
+    up = edge_capture(big_window, tmp_path, pv.ScaleMode.UPSCALE)
+    near = edge_capture(big_window, tmp_path, pv.ScaleMode.FIT, pv.Filter.NEAREST)
+    lin = edge_capture(big_window, tmp_path, pv.ScaleMode.FIT, pv.Filter.LINEAR)
+    row = 300  # far from the thin line
+    # no halo: the edge stays between its two levels
+    assert up[row].min() >= near[row].min() - 1 and up[row].max() <= near[row].max() + 1
+    # sharper than bilinear across the edge, but not a plain copy of the nearest image
+    def soft(img):
+        return int(np.sum((img[row] > 70) & (img[row] < 186)))
+    assert soft(up) < soft(lin)
+    assert not np.array_equal(up, near)

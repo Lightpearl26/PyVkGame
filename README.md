@@ -250,6 +250,14 @@ Any pipeline can draw into any target, because they all use the same format (RGB
 Layout transitions between passes are automatic. Drawing a target into itself raises an
 error.
 
+### ScaleMode.UPSCALE (0.4.0)
+
+`ScaleMode.UPSCALE` lays the canvas out like `FIT` and, when the window is larger, draws it
+with PyVkGame's own edge-adaptive upscaler: a Lanczos-2-like kernel over the 4 x 4 texels
+around each point, narrower across edges and wider along them, clamped to the local range
+(no halo). It is in the spirit of AMD FSR 1 (EASU), not AMD's code. It is a cheap fallback
+when DLSS is not available; for pixel art, `INTEGER` with `Filter.NEAREST` stays the crispest.
+
 ### UI layer (0.4.0)
 
 A render target given to `set_ui_layer()` is drawn over the window **after** the canvas is
@@ -756,7 +764,7 @@ compiled to SPIR-V at build time and embedded, along with `shaders/include/pyvkg
 | M5 ✅ | Effects and post chain, compute with storage textures in submission order, hot reload, Slang and HLSL plugins |
 | M6 ✅ | Ray queries (acceleration structures, 2D shadows and line of sight); optional NVIDIA Streamline module: Reflex + DLSS Super Resolution |
 | 0.3.0 ✅ | Depth targets, depth test/write/compare and culling for custom pipelines; sprites, shapes, text and effects in depth passes; `examples/diorama.py` |
-| 0.4.0 (in progress) | File paths with any Unicode characters on Windows; UI layer drawn after scaling and DLSS (`set_ui_layer`); DLSS motion vectors from a 3D view-projection and depth (`motion_view_proj`, `motion_depth`) |
+| 0.4.0 ✅ | `ScaleMode.UPSCALE` (own edge-adaptive upscaler); file paths with any Unicode characters on Windows; UI layer drawn after scaling and DLSS (`set_ui_layer`); DLSS motion vectors from a 3D view-projection and depth (`motion_view_proj`, `motion_depth`) |
 | Later | Per-sprite motion vectors for DLSS; HUD drawn after upscaling; the audio library, then the game (Heritage of Alkya) |
 
 ## Stress test results (Overload)

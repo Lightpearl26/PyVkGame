@@ -156,6 +156,19 @@ void bind_resources(nb::module_& m) {
         .value("LINES", pvk::Topology::Lines)
         .value("POINTS", pvk::Topology::Points);
 
+    nb::enum_<pvk::CullMode>(m, "CullMode", "Faces a pipeline drops (front = counter-clockwise).")
+        .value("NONE", pvk::CullMode::None)
+        .value("BACK", pvk::CullMode::Back)
+        .value("FRONT", pvk::CullMode::Front);
+
+    nb::enum_<pvk::CompareOp>(m, "CompareOp",
+                              "Depth test: a fragment passes when its depth OP the stored depth.")
+        .value("LESS", pvk::CompareOp::Less)
+        .value("LESS_OR_EQUAL", pvk::CompareOp::LessOrEqual)
+        .value("GREATER", pvk::CompareOp::Greater)
+        .value("GREATER_OR_EQUAL", pvk::CompareOp::GreaterOrEqual)
+        .value("ALWAYS", pvk::CompareOp::Always);
+
     nb::enum_<pvk::ShaderStage>(m, "ShaderStage")
         .value("VERTEX", pvk::ShaderStage::Vertex)
         .value("FRAGMENT", pvk::ShaderStage::Fragment)
@@ -303,6 +316,8 @@ void bind_resources(nb::module_& m) {
     nb::class_<PyPipeline>(m, "Pipeline", "A graphics or compute pipeline.")
         .def_prop_ro("name", [](const PyPipeline& p) { return p.get().name; })
         .def_prop_ro("compute", [](const PyPipeline& p) { return p.get().compute; })
+        .def_prop_ro("depth", [](const PyPipeline& p) { return p.get().depth_format != VK_FORMAT_UNDEFINED; },
+                     "Built with depth_test or depth_write: it draws only into passes with a depth target.")
         .def_prop_ro("push_constant_size", [](const PyPipeline& p) { return p.get().push_constant_size; })
         .def_prop_ro("push_constants", [](const PyPipeline& p) { return push_constant_list(p.get().push_constants); })
         .def_prop_ro("workgroup_size", [](const PyPipeline& p) { return p.get().workgroup_size; })

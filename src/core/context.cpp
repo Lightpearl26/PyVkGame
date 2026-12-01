@@ -311,6 +311,7 @@ void Context::create_device() {
     }();
     ray_query_ = rt_extensions && !disabled_by_env && s_as.accelerationStructure &&
                  s_rq.rayQuery && supported.features.shaderInt64;
+    separate_depth_layouts_ = s12.separateDepthStencilLayouts == VK_TRUE;
 
     VkPhysicalDeviceRayQueryFeaturesKHR f_rq{};
     f_rq.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
@@ -348,6 +349,7 @@ void Context::create_device() {
     f12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
     f12.bufferDeviceAddress = VK_TRUE;
     f12.timelineSemaphore = VK_TRUE;
+    f12.separateDepthStencilLayouts = separate_depth_layouts_ ? VK_TRUE : VK_FALSE;
     if (storage_images_) {
         f12.shaderStorageImageArrayNonUniformIndexing = VK_TRUE;
         f12.descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;

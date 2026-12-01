@@ -30,7 +30,8 @@ constexpr std::uint64_t kNoTimeout = UINT64_MAX;
 void image_barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout old_layout,
                    VkImageLayout new_layout, VkPipelineStageFlags2 src_stage,
                    VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stage,
-                   VkAccessFlags2 dst_access) {
+                   VkAccessFlags2 dst_access,
+                   VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT) {
     VkImageMemoryBarrier2 barrier{};
     barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
     barrier.srcStageMask = src_stage;
@@ -42,7 +43,7 @@ void image_barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout old_layout,
     barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image = image;
-    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    barrier.subresourceRange = {aspect, 0, 1, 0, 1};
     VkDependencyInfo dep{};
     dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
     dep.imageMemoryBarrierCount = 1;
@@ -95,6 +96,23 @@ VkClearValue clear_value(const Color& c, bool srgb_target) {
 
 double now_seconds() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+/// Description of a user pipeline drawing into render targets.
+GraphicsPipelineDesc target_pipeline_desc(const ShaderModule* vertex, const ShaderModule* fragment,
+                                          const PipelineOptions& o) {
+    GraphicsPipelineDesc desc;
+    desc.vertex = vertex;
+    desc.fragment = fragment;
+    desc.color_format = kTargetFormat;
+    desc.blend = o.blend;
+    desc.topology = o.topology;
+    desc.depth_test = o.depth_test;
+    desc.depth_write = o.depth_write;
+    desc.depth_format = (o.depth_test || o.depth_write) ? kDepthFormat : VK_FORMAT_UNDEFINED;
+    desc.depth_compare = o.depth_compare;
+    desc.cull = o.cull;
+    return desc;
 }
 
 void write_member(std::uint8_t* push, std::uint32_t push_size, const PushConstantMember& m,
@@ -153,6 +171,7 @@ void Renderer::close() {
     destroy_frames();
     swapchain_.reset();
     commands_.clear();
+    effects_.clear();
     sprite_count_ = 0;
     sprite_buffers_.reset();
     fullscreen_vs_.reset();
@@ -199,21 +218,27 @@ const ShaderModule& Renderer::fullscreen_vertex_shader() {
     return *fullscreen_vs_;
 }
 
-void Renderer::ensure_builtin_pipelines() {
-    if (sprite_pipelines_[0].is_null()) {
-        const ShaderModule vs = shaders_->from_spirv(words(kSpriteVertSpirv), "<builtin>/sprite.vert");
-        const ShaderModule fs = shaders_->from_spirv(words(kSpriteFragSpirv), "<builtin>/sprite.frag");
-        for (BlendMode blend : {BlendMode::None, BlendMode::Alpha, BlendMode::Premultiplied,
-                                BlendMode::Additive, BlendMode::Multiply}) {
-            GraphicsPipelineDesc desc;
-            desc.vertex = &vs;
-            desc.fragment = &fs;
-            desc.color_format = kTargetFormat;
-            desc.blend = blend;
-            sprite_pipelines_[static_cast<std::size_t>(blend)] =
-                resources_->create_graphics_pipeline(desc, "<builtin>/sprite");
-        }
+void Renderer::ensure_sprite_pipelines(bool depth) {
+    std::array<Handle, 5>& pipelines = sprite_pipelines_[depth ? 1 : 0];
+    if (!pipelines[0].is_null()) return;
+    const ShaderModule vs = shaders_->from_spirv(words(kSpriteVertSpirv), "<builtin>/sprite.vert");
+    const ShaderModule fs = shaders_->from_spirv(words(kSpriteFragSpirv), "<builtin>/sprite.frag");
+    for (BlendMode blend : {BlendMode::None, BlendMode::Alpha, BlendMode::Premultiplied,
+                            BlendMode::Additive, BlendMode::Multiply}) {
+        GraphicsPipelineDesc desc;
+        desc.vertex = &vs;
+        desc.fragment = &fs;
+        desc.color_format = kTargetFormat;
+        desc.blend = blend;
+        // In a depth pass the attachment formats must match; depth_test/depth_write stay off.
+        desc.depth_format = depth ? kDepthFormat : VK_FORMAT_UNDEFINED;
+        pipelines[static_cast<std::size_t>(blend)] = resources_->create_graphics_pipeline(
+            desc, depth ? "<builtin>/sprite (depth pass)" : "<builtin>/sprite");
     }
+}
+
+void Renderer::ensure_builtin_pipelines() {
+    ensure_sprite_pipelines(false);
     if (present_format_ != swapchain_->format()) {
         if (!present_pipeline_.is_null()) resources_->destroy_pipeline(present_pipeline_);
         const ShaderModule fs =
@@ -412,19 +437,47 @@ Renderer::Command Renderer::make_command(Handle pipeline, bool compute,
     return c;
 }
 
-void Renderer::set_target(Handle target) {
+void Renderer::set_target(Handle target, Handle depth, std::optional<float> clear_depth) {
     require_frame("set_target()");
-    if (!target.is_null()) {
-        const TextureInfo* info = resources_->texture_info(target);
-        if (info == nullptr) throw Error("Render target was released");
-        if (!info->render_target) throw Error("This texture is not a render target");
+    const TextureInfo* info = resources_->texture_info(target.is_null() ? canvas_ : target);
+    if (info == nullptr) throw Error("Render target was released");
+    if (!info->render_target) throw Error("This texture is not a render target");
+    if (!depth.is_null()) {
+        const TextureInfo* d = resources_->texture_info(depth);
+        if (d == nullptr) throw Error("Depth target was released");
+        if (!d->depth) throw Error("This texture is not a depth target (create_depth_target)");
+        if (d->width != info->width || d->height != info->height) {
+            throw Error("The depth target (" + std::to_string(d->width) + "x" +
+                        std::to_string(d->height) + ") must have the size of the render target (" +
+                        std::to_string(info->width) + "x" + std::to_string(info->height) + ")");
+        }
+    } else if (clear_depth) {
+        throw Error("clear_depth needs a depth target");
     }
-    if (target == target_) return;
+    if (clear_depth && !(*clear_depth >= 0.0f && *clear_depth <= 1.0f))
+        throw Error("clear_depth must be between 0 and 1");
+    if (target == target_ && depth == depth_target_ && !clear_depth) return;
     target_ = target;
+    depth_target_ = depth;
     Command c;
     c.kind = CommandKind::SetTarget;
     c.handle = target;
+    c.depth = depth;
+    c.clear_depth = clear_depth;
     commands_.push_back(c);
+}
+
+void Renderer::require_depth_match(const Pipeline& pipeline) const {
+    const VkFormat pass = depth_target_.is_null() ? VK_FORMAT_UNDEFINED : kDepthFormat;
+    if (pipeline.depth_format == pass) return;
+    if (pass == VK_FORMAT_UNDEFINED) {
+        throw Error("Pipeline '" + pipeline.name +
+                    "' tests or writes depth: it needs a depth target (set_target(target, "
+                    "depth=...))");
+    }
+    throw Error("Pipeline '" + pipeline.name +
+                "' has no depth state but the pass has a depth target: build it with "
+                "depth_test/depth_write, or call set_target() without depth");
 }
 
 void Renderer::clear_target(const Color& color) {
@@ -443,6 +496,7 @@ void Renderer::draw(Handle pipeline, std::uint32_t vertex_count, std::uint32_t i
         throw Error("Pipeline '" + resources_->pipeline(pipeline)->name +
                     "' was not built for render targets");
     }
+    require_depth_match(*resources_->pipeline(pipeline));
     c.counts = {vertex_count, instance_count, first_vertex};
     commands_.push_back(c);
 }
@@ -457,6 +511,7 @@ void Renderer::dispatch(Handle pipeline, std::uint32_t x, std::uint32_t y, std::
 
 SpriteInstance* Renderer::push_sprites(std::size_t count) {
     require_frame("Drawing");
+    if (!depth_target_.is_null()) ensure_sprite_pipelines(true);
     const std::size_t first = sprite_count_;
     if (first + count > std::numeric_limits<std::uint32_t>::max()) throw Error("Too many sprites");
     if (target_.is_null() && scale_mode_ == ScaleMode::Dlss) {  // DLSS motion camera vote
@@ -490,6 +545,7 @@ SpriteInstance* Renderer::push_sprites(std::size_t count) {
 
 void Renderer::draw_sprite_buffer(Handle buffer, std::uint32_t first, std::uint32_t count) {
     require_frame("draw_sprites()");
+    if (!depth_target_.is_null()) ensure_sprite_pipelines(true);
     const GpuBuffer* b = resources_->buffer(buffer);
     if (b == nullptr) throw Error("Buffer was released");
     const VkDeviceSize available = b->size / sizeof(SpriteInstance);
@@ -536,27 +592,72 @@ void Renderer::watch(Recipe& recipe) {
 }
 
 Handle Renderer::create_pipeline(std::shared_ptr<const ShaderModule> fragment,
-                                 std::shared_ptr<const ShaderModule> vertex, BlendMode blend,
-                                 Topology topology, const std::string& name) {
+                                 std::shared_ptr<const ShaderModule> vertex,
+                                 const PipelineOptions& options, const std::string& name) {
     if (!fragment) throw Error("create_pipeline needs a fragment shader");
-    GraphicsPipelineDesc desc;
-    desc.vertex = vertex ? vertex.get() : &fullscreen_vertex_shader();
-    desc.fragment = fragment.get();
-    desc.color_format = kTargetFormat;
-    desc.blend = blend;
-    desc.topology = topology;
+    const GraphicsPipelineDesc desc = target_pipeline_desc(
+        vertex ? vertex.get() : &fullscreen_vertex_shader(), fragment.get(), options);
     const Handle handle = resources()->create_graphics_pipeline(desc, name);
-    Recipe r{handle, false, std::move(vertex), std::move(fragment), blend, topology, name, {}, {}};
+    Recipe r{handle, false, std::move(vertex), std::move(fragment), options, name, {}, {}};
     watch(r);
     if (!r.watched.empty()) recipes_.push_back(std::move(r));
     return handle;
+}
+
+Handle Renderer::create_effect(std::shared_ptr<const ShaderModule> fragment, BlendMode blend,
+                               const std::string& name) {
+    PipelineOptions options;
+    options.blend = blend;
+    const Handle handle = create_pipeline(fragment, nullptr, options, name);
+    prune_effects();
+    effects_.push_back({handle, std::move(fragment), options, name, {}});
+    return handle;
+}
+
+void Renderer::prune_effects() {
+    // Forget effects whose pipeline was released; their depth variant goes with them.
+    std::erase_if(effects_, [this](const EffectSource& e) {
+        if (resources_->pipeline(e.pipeline) != nullptr) return false;
+        if (!e.depth_variant.is_null()) resources_->destroy_pipeline(e.depth_variant);
+        return true;
+    });
+}
+
+Handle Renderer::effect_pipeline_for_pass(Handle pipeline) {
+    if (depth_target_.is_null()) return pipeline;
+    const Pipeline* p = resources_->pipeline(pipeline);
+    if (p == nullptr || p->depth_format != VK_FORMAT_UNDEFINED) return pipeline;
+    prune_effects();
+    auto it = std::find_if(effects_.begin(), effects_.end(),
+                           [&](const EffectSource& e) { return e.pipeline == pipeline; });
+    if (it == effects_.end()) return pipeline;  // not an effect: require_depth_match reports it
+    if (it->depth_variant.is_null()) {
+        GraphicsPipelineDesc desc =
+            target_pipeline_desc(&fullscreen_vertex_shader(), it->fragment.get(), it->options);
+        desc.depth_format = kDepthFormat;  // matches the pass; depth test and write stay off
+        it->depth_variant = resources_->create_graphics_pipeline(desc, it->name);
+    }
+    return it->depth_variant;
+}
+
+void Renderer::reload_effect_variant(Handle pipeline,
+                                     const std::shared_ptr<const ShaderModule>& fragment) {
+    auto it = std::find_if(effects_.begin(), effects_.end(),
+                           [&](const EffectSource& e) { return e.pipeline == pipeline; });
+    if (it == effects_.end()) return;
+    it->fragment = fragment;
+    if (it->depth_variant.is_null() || resources_->pipeline(it->depth_variant) == nullptr) return;
+    GraphicsPipelineDesc desc =
+        target_pipeline_desc(&fullscreen_vertex_shader(), fragment.get(), it->options);
+    desc.depth_format = kDepthFormat;
+    resources_->replace_pipeline(it->depth_variant, resources_->build_graphics(desc, it->name));
 }
 
 Handle Renderer::create_compute_pipeline(std::shared_ptr<const ShaderModule> compute,
                                          const std::string& name) {
     if (!compute) throw Error("create_compute_pipeline needs a compute shader");
     const Handle handle = resources()->create_compute_pipeline(*compute, name);
-    Recipe r{handle, true, nullptr, std::move(compute), BlendMode::None, Topology::Triangles, name, {}, {}};
+    Recipe r{handle, true, nullptr, std::move(compute), {}, name, {}, {}};
     watch(r);
     if (!r.watched.empty()) recipes_.push_back(std::move(r));
     return handle;
@@ -576,15 +677,12 @@ bool Renderer::rebuild(Recipe& r) {
         if (r.compute) {
             rebuilt = resources_->build_compute(*fragment, r.name);
         } else {
-            GraphicsPipelineDesc desc;
-            desc.vertex = vertex ? vertex.get() : &fullscreen_vertex_shader();
-            desc.fragment = fragment.get();
-            desc.color_format = kTargetFormat;
-            desc.blend = r.blend;
-            desc.topology = r.topology;
+            const GraphicsPipelineDesc desc = target_pipeline_desc(
+                vertex ? vertex.get() : &fullscreen_vertex_shader(), fragment.get(), r.options);
             rebuilt = resources_->build_graphics(desc, r.name);
         }
         resources_->replace_pipeline(r.pipeline, std::move(rebuilt));
+        if (!r.compute) reload_effect_variant(r.pipeline, fragment);
         r.fragment = std::move(fragment);
         r.vertex = std::move(vertex);
         r.error.clear();
@@ -627,6 +725,9 @@ void Renderer::apply_effect(Handle pipeline, Handle source, std::span<const std:
     if (src == nullptr) throw Error("Effect source texture was released");
     const Handle current = target_.is_null() ? canvas_ : target_;
     if (source == current) throw Error("An effect can't read the target it draws into");
+    if (source == depth_target_) throw Error("An effect can't read the depth target of its pass");
+    c.handle = effect_pipeline_for_pass(pipeline);
+    require_depth_match(*resources_->pipeline(c.handle));
     c.kind = CommandKind::Effect;
     c.source = source;
     c.filter = filter;
@@ -766,6 +867,7 @@ bool Renderer::begin_frame() {
     canvas_cameras_.clear();
     label_depth_ = 0;
     target_ = Handle{};
+    depth_target_ = Handle{};
     camera_ = Camera{};
     in_frame_ = true;
     return true;
@@ -776,6 +878,13 @@ void Renderer::record_passes(VkCommandBuffer cmd, VkDeviceAddress sprite_address
     VkPipelineLayout layout = resources_->pipeline_layout();
 
     Handle current = canvas_;  // the target the next pass renders into
+    Handle current_depth;      // its depth attachment (null = none)
+    std::optional<float> depth_clear;  // clear value for the next pass's depth attachment
+    const VkImageLayout depth_layout = context_->separate_depth_layouts()
+                                           ? VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL
+                                           : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    constexpr VkPipelineStageFlags2 kDepthStages = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                                                   VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
     bool open = false;
     bool canvas_cleared = false;
     bool compute_set_bound = false;
@@ -793,6 +902,16 @@ void Renderer::record_passes(VkCommandBuffer cmd, VkDeviceAddress sprite_address
                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                       VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         *access->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        if (!current_depth.is_null()) {  // later commands may sample it
+            if (auto depth = resources_->texture_access(current_depth)) {
+                image_barrier(cmd, depth->image, depth_layout,
+                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kDepthStages,
+                              VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                              VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                              VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
+                *depth->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            }
+        }
         open = false;
     };
     auto begin_pass = [&](const Color* clear) {
@@ -824,6 +943,28 @@ void Renderer::record_passes(VkCommandBuffer cmd, VkDeviceAddress sprite_address
         info.layerCount = 1;
         info.colorAttachmentCount = 1;
         info.pColorAttachments = &color;
+        VkRenderingAttachmentInfo depth{};
+        if (!current_depth.is_null()) {
+            auto d = resources_->texture_access(current_depth);
+            if (!d) throw Error("Depth target was released during the frame");
+            image_barrier(cmd, d->image, *d->layout, depth_layout,
+                          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                          VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                              VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                          kDepthStages,
+                          VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                              VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                          VK_IMAGE_ASPECT_DEPTH_BIT);
+            *d->layout = depth_layout;
+            depth.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+            depth.imageView = d->view;
+            depth.imageLayout = depth_layout;
+            depth.loadOp = depth_clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+            depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            if (depth_clear) depth.clearValue.depthStencil = {*depth_clear, 0};
+            depth_clear.reset();
+            info.pDepthAttachment = &depth;
+        }
         vkCmdBeginRendering(cmd, &info);
 
         const VkViewport vp{0.0f, 0.0f, float(extent.width), float(extent.height), 0.0f, 1.0f};
@@ -893,6 +1034,9 @@ void Renderer::record_passes(VkCommandBuffer cmd, VkDeviceAddress sprite_address
             case CommandKind::SetTarget:
                 end_pass();
                 current = c.handle.is_null() ? canvas_ : c.handle;
+                current_depth = c.depth;
+                depth_clear = c.clear_depth;
+                if (depth_clear) begin_pass(nullptr);  // clear now, even if nothing is drawn
                 break;
             case CommandKind::Clear:
                 end_pass();
@@ -915,8 +1059,9 @@ void Renderer::record_passes(VkCommandBuffer cmd, VkDeviceAddress sprite_address
             case CommandKind::Sprites: {
                 if (c.sprite_count == 0) break;
                 if (!open) begin_pass(nullptr);
-                const Pipeline* p =
-                    resources_->pipeline(sprite_pipelines_[static_cast<std::size_t>(c.blend)]);
+                const Pipeline* p = resources_->pipeline(
+                    sprite_pipelines_[current_depth.is_null() ? 0 : 1]
+                                     [static_cast<std::size_t>(c.blend)]);
                 if (p->handle != bound) {
                     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->handle);
                     bound = p->handle;
@@ -940,6 +1085,7 @@ void Renderer::record_passes(VkCommandBuffer cmd, VkDeviceAddress sprite_address
     end_pass();
     if (!canvas_cleared) {  // nothing touched the canvas: still clear it
         current = canvas_;
+        current_depth = Handle{};
         begin_pass(nullptr);
         end_pass();
     }
@@ -967,7 +1113,8 @@ Handle Renderer::record_post_effects(VkCommandBuffer cmd) {
     for (const PostEffect& effect : post_effects_) {
         const Pipeline* p = resources_->pipeline(effect.pipeline);
         if (p == nullptr) continue;
-        if (p->color_format != kTargetFormat || p->compute)
+        if (p->color_format != kTargetFormat || p->compute ||
+            p->depth_format != VK_FORMAT_UNDEFINED)
             throw Error("Post effect '" + p->name + "' is not a fullscreen effect pipeline");
         const Handle dst = post_targets_[i++ % 2];
         auto access = resources_->texture_access(dst);

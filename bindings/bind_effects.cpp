@@ -131,8 +131,7 @@ void bind_effects(nb::module_& m, nb::class_<pvk::Renderer>& cls) {
                std::optional<std::string> name) {
                 auto fs = resolve_shader(r, fragment, pvk::ShaderStage::Fragment);
                 auto& rm = r.resources();
-                const pvk::Handle h =
-                    r.create_pipeline(fs, nullptr, blend, pvk::Topology::Triangles, name.value_or(fs->name));
+                const pvk::Handle h = r.create_effect(fs, blend, name.value_or(fs->name));
                 nb::object pipeline = nb::cast(new PyPipeline{rm, h}, nb::rv_policy::take_ownership);
                 return PyEffect{std::move(pipeline), nb::dict(), filter};
             },

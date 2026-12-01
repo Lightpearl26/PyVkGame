@@ -5,6 +5,7 @@ add_executable(pyvkgame_tests
   test_color.cpp
   test_memory.cpp
   test_shaders.cpp
+  test_pipeline_depth.cpp
   test_scaling.cpp
   test_text.cpp
   test_input.cpp

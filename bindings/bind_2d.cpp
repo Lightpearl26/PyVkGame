@@ -195,16 +195,42 @@ void bind_renderer_2d(nb::class_<pvk::Renderer>& cls) {
            "width"_a, "height"_a, nb::rv_policy::take_ownership,
            "A texture you can draw into with set_target() and then draw like any texture.")
         .def(
+            "create_depth_target",
+            [](pvk::Renderer& r, std::uint32_t width, std::uint32_t height) {
+                auto& rm = r.resources();
+                return new PyTexture{rm, rm->create_depth_target(width, height)};
+            },
+            "width"_a, "height"_a, nb::rv_policy::take_ownership,
+            "A depth buffer (D32_SFLOAT, cleared to 1.0) for set_target(target, depth=...). "
+            "Shaders can sample it afterwards through pvk_textures[texture.index] (one float): "
+            "use texelFetch or Filter.NEAREST (Vulkan does not guarantee linear filtering of "
+            "D32 float), and never while it is attached to the current pass (undefined "
+            "behaviour).")
+        .def(
             "set_target",
-            [](pvk::Renderer& r, nb::handle target) {
-                if (target.is_none()) r.set_target(pvk::Handle{});
-                else {
+            [](pvk::Renderer& r, nb::handle target, nb::handle depth, std::optional<float> clear_depth) {
+                pvk::Handle color, depth_handle;
+                if (!target.is_none()) {
                     PyTexture& t = nb::cast<PyTexture&>(target);
                     (void)t.info();
-                    r.set_target(t.handle);
+                    color = t.handle;
                 }
+                if (!depth.is_none()) {
+                    PyTexture& d = nb::cast<PyTexture&>(depth);
+                    (void)d.info();
+                    depth_handle = d.handle;
+                }
+                r.set_target(color, depth_handle, clear_depth);
             },
-            "target"_a.none(), "Draw into a render target, or back into the canvas with None.")
+            "target"_a.none(), "depth"_a.none() = nb::none(), "clear_depth"_a = nb::none(),
+            nb::sig("def set_target(self, target: Texture | None, depth: Texture | None = None, "
+                    "clear_depth: float | None = None) -> None"),
+            "Draw into a render target, or back into the canvas with None. depth: a depth "
+            "target of the same size, attached to the passes that follow (pipelines built "
+            "with depth_test or depth_write need one; sprites, shapes, text and effects draw "
+            "there too, without testing or writing depth). clear_depth (0..1) clears it right "
+            "away. Sampling a depth target while it is attached to the current pass is "
+            "undefined behaviour; sample it with texelFetch or Filter.NEAREST.")
         .def(
             "clear",
             [](pvk::Renderer& r, nb::handle color) { r.clear_target(parse_color(color)); },

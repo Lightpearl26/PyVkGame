@@ -1,6 +1,6 @@
 # API reference
 
-Every public name of `pyvkgame` (version 0.2, branch `v2`), with its signature, default
+Every public name of `pyvkgame` (version 0.3, branch `v2`), with its signature, default
 values and accepted values. The [guides](README.md#guides) explain how the pieces fit
 together; this page is for looking things up.
 
@@ -31,7 +31,7 @@ Contents: [Module](#module-level) · [Window](#window) · [Input](#input) ·
 
 | Name | Description |
 |------|-------------|
-| `__version__` | Version string of the package (`"0.2.0"`). |
+| `__version__` | Version string of the package (`"0.3.0"`). |
 | `build_type()` | `"Debug"` or `"Release"`: how the native core was built. Debug builds turn validation on by default. |
 | `format_version(packed: int) -> str` | Formats a packed Vulkan version (`DeviceInfo.api_version`) as `"major.minor.patch"`. |
 | `probe_vulkan() -> ProbeResult` | Reports the Vulkan loader and every GPU without creating a window. Never raises. See [Diagnostics](#diagnostics). |
@@ -344,6 +344,7 @@ as r:` closes it on exit).
 | `create_texture(pixels=None, width=0, height=0, srgb=True) -> Texture` | From a `(height, width, 3 or 4)` uint8 array, or an empty transparent `width × height` texture. `srgb=False` for data (normal maps, lookup tables). |
 | `load_texture(path, srgb=True) -> Texture` | PNG, JPEG, BMP, TGA, GIF (first frame), PSD, HDR, PNM (stb_image). |
 | `create_render_target(width, height) -> Texture` | A texture you can draw into with `set_target()`. Keeps its content between frames. |
+| `create_depth_target(width, height) -> Texture` | A depth buffer (`D32_SFLOAT`, starts cleared to 1.0) to attach with `set_target(target, depth=...)`. See [Depth](#depth). |
 | `create_storage_texture(width, height, format=TextureFormat.RGBA16F) -> Texture` | Writable by compute shaders (`pvk_images[index]`), sampleable by everything. Starts cleared to zero. |
 | `storage_textures_supported -> bool` | The GPU supports storage images without a declared format. |
 | `create_buffer(size: int, memory=BufferMemory.SHARED) -> Buffer` | GPU storage buffer of `size` bytes. `memory` picks where it lives: see [BufferMemory](#buffer). |
@@ -364,7 +365,7 @@ as r:` closes it on exit).
 | `draw_text(font, text, x, y, color=None, max_width=0.0, align=TextAlign.LEFT, line_spacing=1.0) -> (w, h)` | Draws text with the top-left of its box at `(x, y)`. Wraps at `max_width` when > 0; `align` places each line in a box `max_width` wide. `color=None` is white. `\n` starts a new line. Returns the box size. |
 | `camera` (rw) | `Camera` for the sprites drawn next, or `None` (identity). Reset at every `begin_frame()`. |
 | `sprite_blend` (rw) | `BlendMode` for the sprites drawn next (`ALPHA` by default). |
-| `set_target(target)` | Draw into a render target (`Texture` from `create_render_target`), or back into the canvas with `None`. |
+| `set_target(target, depth=None, clear_depth=None)` | Draw into a render target (`Texture` from `create_render_target`), or back into the canvas with `None`. `depth`: a depth target of the same size attached to the passes that follow; `clear_depth` (0 to 1) clears it at once. See [Depth](#depth). |
 | `clear(color=(0, 0, 0, 0))` | Clears the current target. |
 
 #### `draw_sprite` parameters
@@ -388,7 +389,7 @@ as r:` closes it on exit).
 |--------|-------------|
 | `load_shader(path, stage=None, defines=None) -> Shader` | Loads `.vert` / `.frag` / `.comp` GLSL, `.spv`, or a registered extension (`.slang`, `.hlsl`). The stage comes from the extension (`x.frag.slang` → fragment) unless `stage` is given. `defines`: `{"NAME": "value"}` (use `""` for a bare define). |
 | `compile_shader(source, stage, name="<source>", defines=None) -> Shader` | Compiles GLSL source text. `#include` of `pyvkgame.glsl` / `pyvkgame_rt.glsl` works; relative includes don't (there is no file). |
-| `create_pipeline(fragment, vertex=None, blend=BlendMode.ALPHA, topology=Topology.TRIANGLES, name=None) -> Pipeline` | Graphics pipeline drawing into the canvas or render targets. `fragment`/`vertex`: `Shader` or path. Without `vertex`, a fullscreen triangle (draw 3 vertices; the fragment shader gets `v_uv` at location 0). |
+| `create_pipeline(fragment, vertex=None, blend=BlendMode.ALPHA, topology=Topology.TRIANGLES, name=None, depth_test=False, depth_write=False, depth_compare=CompareOp.LESS_OR_EQUAL, cull=CullMode.NONE) -> Pipeline` | Graphics pipeline drawing into the canvas or render targets. `fragment`/`vertex`: `Shader` or path. Without `vertex`, a fullscreen triangle (draw 3 vertices; the fragment shader gets `v_uv` at location 0). `depth_test` / `depth_write` make it a depth pipeline, `depth_compare` is its test, `cull` the faces it drops: see [Depth](#depth). |
 | `create_compute_pipeline(shader, name=None) -> Pipeline` | Compute pipeline from a `Shader` or path. |
 | `draw(pipeline, vertex_count=3, instance_count=1, first_vertex=0, push=None)` | Queues a draw on the current target. `push`: dict of push constants by name, or raw `bytes`. |
 | `dispatch(pipeline, x, y=1, z=1, push=None)` | Queues a compute dispatch of `x × y × z` **workgroups**. |
@@ -401,6 +402,46 @@ as r:` closes it on exit).
 | `register_compiler(extension, compile)` | Compiles files ending in `extension` with `compile(path: str, stage: ShaderStage, defines: dict) -> bytes` (SPIR-V). |
 | `unregister_compiler(extension)`, `compiler_extensions -> list[str]` | Manage the registry. |
 | `shader_cache_hits`, `shader_compilations`, `cache_dir` | Disk cache statistics and folder (`""` when disabled). |
+
+### Depth
+
+For 3D scenes (a diorama map, boxes and standing cards) drawn with your own vertex shader and
+camera matrix.
+
+```python
+depth = renderer.create_depth_target(1920, 1080)        # D32_SFLOAT, starts cleared to 1.0
+boxes = renderer.create_pipeline("box.frag", "box.vert", depth_test=True, depth_write=True,
+                                 depth_compare=pv.CompareOp.LESS_OR_EQUAL,
+                                 cull=pv.CullMode.BACK)
+renderer.set_target(None, depth=depth, clear_depth=1.0)  # the canvas, with depth
+renderer.draw(boxes, 36, push={"view_proj": matrix})
+renderer.draw_text(font, "HUD", 20, 20)                 # built-ins ignore depth: on top
+renderer.set_target(None)                               # later passes have no depth
+```
+
+| Member | Description |
+|--------|-------------|
+| `create_depth_target(width, height) -> Texture` | A depth target, `D32_SFLOAT`, starts cleared to 1.0. As a `Texture` its `format` is `R32F` and `render_target` is `False`. Raises when the GPU can't use `D32_SFLOAT` as an attachment, for sampling and clears. |
+| `set_target(target, depth=None, clear_depth=None)` | `depth` is attached to the passes that follow, until the next `set_target`. It must come from `create_depth_target` and have the size of the colour target (the canvas size for `None`); otherwise `PyVkGameError`. `clear_depth` (0 to 1) clears it right away, even if nothing is drawn; it needs a depth target. Without `clear_depth` the depth keeps its content, so several passes can share it. Layout transitions and barriers are automatic. |
+| `create_pipeline(..., depth_test=False, depth_write=False, depth_compare=CompareOp.LESS_OR_EQUAL, cull=CullMode.NONE)` | `depth_test` or `depth_write` builds a depth pipeline (it records the depth format). Write without test is allowed (the depth then keeps the last draw). `cull`: `CullMode.BACK` or `FRONT` drops those faces; front faces are counter-clockwise in framebuffer coordinates (y down), so mind a matrix that flips an axis. Hot reload keeps all of these options. |
+| `Pipeline.depth -> bool` | Built with `depth_test` or `depth_write`. Such a pipeline draws only while a depth target is set; a pipeline without depth state can't draw while one is set. Both mistakes raise `PyVkGameError` naming the pipeline. |
+
+**Built-ins in a depth pass.** Sprites (`draw_sprite`, `draw_sprites` from an array or a
+`Buffer`), shapes, text and effects (`apply`) also draw in a pass with a depth target. They
+neither test nor write depth: they cover whatever was drawn before them, in submission order,
+so a HUD drawn last stays on top. Each uses a variant of its pipeline for the depth format,
+built on first use (effects follow hot reload). Post effects (`post_effects`) run on the canvas
+after the frame, without depth.
+
+**Sampling depth.** Once its pass is over, a depth target is a regular bindless texture
+(`pvk_textures[depth.index]`, one float in `.r`). Use `texelFetch` or `Filter.NEAREST`: Vulkan
+does not guarantee linear filtering of D32 float. Sampling it while it is attached to the
+current pass is undefined behaviour; `apply()` with the depth target of the current pass as its
+`source` raises. `Texture.update` refuses depth targets.
+
+**Limits.** One format (`D32_SFLOAT`), no stencil, no depth bias, no MSAA. A depth target
+can't be a colour target. When the device lacks `separateDepthStencilLayouts`, the
+depth-stencil layout is used instead (same behaviour).
 
 ### Device and validation
 
@@ -440,8 +481,8 @@ as r:` closes it on exit).
 
 ## Texture
 
-Created by `create_texture`, `load_texture`, `create_render_target` or
-`create_storage_texture`. Not copyable; freed when released or garbage-collected (once the
+Created by `create_texture`, `load_texture`, `create_render_target`,
+`create_storage_texture` or `create_depth_target`. Not copyable; freed when released or garbage-collected (once the
 GPU no longer uses it).
 
 | Member | Description |
@@ -450,7 +491,7 @@ GPU no longer uses it).
 | `index` | Position in `pvk_textures[]` / `pvk_images[]`: what shaders receive. |
 | `format -> TextureFormat` | `RGBA8_SRGB` for images and render targets, the requested format for storage textures. |
 | `srgb -> bool` | The texture is sRGB-encoded. |
-| `render_target -> bool`, `storage -> bool` | What it was created as. |
+| `render_target -> bool`, `storage -> bool` | What it was created as (a depth target from `create_depth_target` is neither; its `format` is `R32F`). |
 | `valid -> bool` | Not released, and the renderer is still open. |
 | `update(pixels)` | Replaces the pixels with a `(height, width, 4)` uint8 array of the same size. Uploaded at the start of the next frame. |
 | `release()` | Frees it now (the GPU copy is destroyed when no frame in flight uses it). |
@@ -498,6 +539,7 @@ and more once large textures have been freed (an access violation, with no Vulka
 | Member | Description |
 |--------|-------------|
 | `name`, `compute` | Label; `True` for compute pipelines. |
+| `depth -> bool` | Built with `depth_test` or `depth_write`: it draws only into passes with a depth target. See [Depth](#depth). |
 | `push_constants`, `push_constant_size`, `workgroup_size` | Merged from its shaders. |
 | `pack(values: dict) -> bytes` | The exact bytes `draw()`/`dispatch()` would send for `values`. |
 | `release()` | Frees it once the GPU is done with it. |
@@ -678,6 +720,8 @@ index), colour (packed int or any colour) and sampler.
 | `ShaderStage` | `VERTEX`, `FRAGMENT`, `COMPUTE` |
 | `BufferMemory` | `SHARED` (host-cached, the default), `DYNAMIC` (CPU-written, fast GPU reads), `GPU` (device-local, fastest for the GPU). See [Buffer](#buffer). |
 | `TextureFormat` | `RGBA8_SRGB`, `RGBA8`, `RGBA16F`, `RGBA32F`, `R32F` |
+| `CompareOp` | Depth test of a pipeline (`depth_compare`): a fragment passes when its depth compares so with the stored one. `LESS`, `LESS_OR_EQUAL` (default), `GREATER`, `GREATER_OR_EQUAL`, `ALWAYS` |
+| `CullMode` | Faces a pipeline drops (`cull`): `NONE` (default), `BACK`, `FRONT` (front = counter-clockwise in framebuffer coordinates, y down) |
 | `CursorMode` | `NORMAL`, `HIDDEN`, `DISABLED` |
 | `MouseButton` (IntEnum) | `LEFT`, `RIGHT`, `MIDDLE`, `BUTTON_4` … `BUTTON_8` |
 | `GamepadButton` (IntEnum) | `A`, `B`, `X`, `Y`, `LEFT_BUMPER`, `RIGHT_BUMPER`, `BACK`, `START`, `GUIDE`, `LEFT_THUMB`, `RIGHT_THUMB`, `DPAD_UP`, `DPAD_RIGHT`, `DPAD_DOWN`, `DPAD_LEFT` |

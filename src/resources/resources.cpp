@@ -22,7 +22,8 @@ constexpr VkDeviceSize kMaxSharedBuffer = (VkDeviceSize{4} << 30) - (VkDeviceSiz
 
 void barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to,
              VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
-             VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access) {
+             VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access,
+             VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT) {
     VkImageMemoryBarrier2 b{};
     b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
     b.srcStageMask = src_stage;
@@ -34,7 +35,7 @@ void barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayo
     b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = image;
-    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    b.subresourceRange = {aspect, 0, 1, 0, 1};
     VkDependencyInfo dep{};
     dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
     dep.imageMemoryBarrierCount = 1;
@@ -172,6 +173,7 @@ Pipeline ResourceManager::build_graphics(const GraphicsPipelineDesc& desc, const
     Pipeline p;
     p.name = name;
     p.color_format = desc.color_format;
+    p.depth_format = desc.depth_format;
     p.push_constants =
         merge_push_constants({&desc.vertex->reflection, &desc.fragment->reflection});
     p.push_constant_size = std::max(desc.vertex->reflection.push_constant_size,
@@ -382,6 +384,18 @@ Handle ResourceManager::create_render_target(std::uint32_t width, std::uint32_t 
     return create_texture_impl(width, height, TextureFormat::Rgba8Srgb, nullptr, 0, true, false);
 }
 
+Handle ResourceManager::create_depth_target(std::uint32_t width, std::uint32_t height) {
+    Gpu& g = gpu();
+    VkFormatProperties props{};
+    vkGetPhysicalDeviceFormatProperties(g.context().physical_device(), kDepthFormat, &props);
+    const VkFormatFeatureFlags needed = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                                        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                        VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    if ((props.optimalTilingFeatures & needed) != needed)
+        throw Error("This GPU can't use D32_SFLOAT depth targets (attachment, sampling, clear)");
+    return create_texture_impl(width, height, TextureFormat::R32Float, nullptr, 0, false, false, true);
+}
+
 Handle ResourceManager::create_storage_texture(std::uint32_t width, std::uint32_t height,
                                                TextureFormat format) {
     if (!storage_supported_)
@@ -397,18 +411,19 @@ Handle ResourceManager::create_storage_texture(std::uint32_t width, std::uint32_
 Handle ResourceManager::create_texture_impl(std::uint32_t width, std::uint32_t height,
                                             TextureFormat format, const std::uint8_t* pixels,
                                             std::size_t row_stride, bool render_target,
-                                            bool storage) {
+                                            bool storage, bool depth) {
     Gpu& gpu = this->gpu();
     if (width == 0 || height == 0) throw Error("Texture size must be at least 1×1");
     reserve_texture_slot();
 
     Texture tex;
-    tex.info = {width, height, format, 0, render_target, storage};
+    tex.info = {width, height, format, 0, render_target, storage, depth};
+    const VkImageAspectFlags aspect = depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
 
     VkImageCreateInfo image{};
     image.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     image.imageType = VK_IMAGE_TYPE_2D;
-    image.format = to_vk(format);
+    image.format = depth ? kDepthFormat : to_vk(format);
     image.extent = {width, height, 1};
     image.mipLevels = 1;
     image.arrayLayers = 1;
@@ -418,6 +433,9 @@ Handle ResourceManager::create_texture_impl(std::uint32_t width, std::uint32_t h
                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     if (render_target) image.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     if (storage) image.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    if (depth)
+        image.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     image.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     tex.image = gpu.create_image(image);
 
@@ -428,7 +446,7 @@ Handle ResourceManager::create_texture_impl(std::uint32_t width, std::uint32_t h
         view.image = tex.image.image;
         view.viewType = VK_IMAGE_VIEW_TYPE_2D;
         view.format = image.format;
-        view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        view.subresourceRange = {aspect, 0, 1, 0, 1};
         check(vkCreateImageView(gpu.device(), &view, nullptr, &tex.view), "vkCreateImageView");
         if (pixels != nullptr) staging = stage_pixels(width, height, pixels, row_stride);
     } catch (...) {
@@ -469,6 +487,7 @@ void ResourceManager::update_texture(Handle texture, const std::uint8_t* pixels,
     const Texture* tex = textures_.get(texture);
     if (tex == nullptr) throw Error("Texture was destroyed");
     if (pixels == nullptr) throw Error("update_texture needs pixel data");
+    if (tex->info.depth) throw Error("Depth targets can't be updated from pixels");
     if (texel_size(tex->info.format) != 4) throw Error("Only RGBA8 textures can be updated from pixels");
     uploads_.push_back({texture, stage_pixels(tex->info.width, tex->info.height, pixels, row_stride)});
 }
@@ -480,6 +499,7 @@ void ResourceManager::update_texture_region(Handle texture, std::uint32_t x, std
     const Texture* tex = textures_.get(texture);
     if (tex == nullptr) throw Error("Texture was destroyed");
     if (pixels == nullptr) throw Error("update_texture_region needs pixel data");
+    if (tex->info.depth) throw Error("Depth targets can't be updated from pixels");
     if (width == 0 || height == 0) return;
     if (x + width > tex->info.width || y + height > tex->info.height)
         throw Error("Region is outside the texture");
@@ -710,11 +730,13 @@ void ResourceManager::record_uploads(VkCommandBuffer cmd, std::uint64_t submit_v
             gpu.destroy_buffer(u.staging);
             continue;
         }
+        const VkImageAspectFlags aspect =
+            tex->info.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
         // Previous frames may still be sampling this image: wait for them (execution
         // dependency on earlier submissions) before overwriting it.
         barrier(cmd, tex->image.image, tex->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
-                VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                VK_ACCESS_2_TRANSFER_WRITE_BIT, aspect);
         if (u.staging.buffer != VK_NULL_HANDLE) {
             VkBufferImageCopy region{};
             region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -727,6 +749,11 @@ void ResourceManager::record_uploads(VkCommandBuffer cmd, std::uint64_t submit_v
             gpu.defer_at(submit_value, [&gpu, staging = u.staging]() mutable {
                 gpu.destroy_buffer(staging);
             });
+        } else if (tex->info.depth) {
+            const VkClearDepthStencilValue far{1.0f, 0};
+            const VkImageSubresourceRange range{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+            vkCmdClearDepthStencilImage(cmd, tex->image.image,
+                                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &far, 1, &range);
         } else {
             const VkClearColorValue transparent{};
             const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -740,7 +767,8 @@ void ResourceManager::record_uploads(VkCommandBuffer cmd, std::uint64_t submit_v
                 VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                 VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
-                    VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+                    VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                aspect);
         tex->layout = final_layout;
     }
     uploads_.clear();

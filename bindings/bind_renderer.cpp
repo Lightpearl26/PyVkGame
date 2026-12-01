@@ -216,21 +216,34 @@ void bind_renderer(nb::module_& m) {
         .def(
             "create_pipeline",
             [](pvk::Renderer& r, nb::handle fragment, nb::handle vertex, pvk::BlendMode blend,
-               pvk::Topology topology, std::optional<std::string> name) {
+               pvk::Topology topology, std::optional<std::string> name, bool depth_test,
+               bool depth_write, pvk::CompareOp depth_compare, pvk::CullMode cull) {
                 auto fs = resolve_shader(r, fragment, pvk::ShaderStage::Fragment);
                 std::shared_ptr<pvk::ShaderModule> vs;
                 if (!vertex.is_none()) vs = resolve_shader(r, vertex, pvk::ShaderStage::Vertex);
                 const std::string label = name.value_or(fs->name);
+                pvk::PipelineOptions options;
+                options.blend = blend;
+                options.topology = topology;
+                options.depth_test = depth_test;
+                options.depth_write = depth_write;
+                options.depth_compare = depth_compare;
+                options.cull = cull;
                 auto& rm = r.resources();
-                return new PyPipeline{rm, r.create_pipeline(fs, vs, blend, topology, label)};
+                return new PyPipeline{rm, r.create_pipeline(fs, vs, options, label)};
             },
             "fragment"_a, "vertex"_a = nb::none(), "blend"_a = pvk::BlendMode::Alpha,
             "topology"_a = pvk::Topology::Triangles, "name"_a = nb::none(),
+            "depth_test"_a = false, "depth_write"_a = false,
+            "depth_compare"_a = pvk::CompareOp::LessOrEqual, "cull"_a = pvk::CullMode::None,
             nb::rv_policy::take_ownership,
             "Build a graphics pipeline that draws into the canvas or a render target. fragment/vertex: Shader objects "
             "or file paths. Without a vertex shader, a fullscreen triangle is used "
             "(draw with vertex_count=3; the fragment shader receives v_uv at location 0). "
-            "Pipelines built from files are rebuilt by reload_shaders() when the files change.")
+            "Pipelines built from files are rebuilt by reload_shaders() when the files change. "
+            "depth_test/depth_write: the pipeline draws into targets set with a depth target "
+            "(set_target(target, depth=...)) and only there. cull: faces to drop (front faces "
+            "are counter-clockwise).")
         .def(
             "create_compute_pipeline",
             [](pvk::Renderer& r, nb::handle shader, std::optional<std::string> name) {

@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "pyvkgame"
-version = "0.2.0.dev0"
+version = "0.3.0"
 description = "GPU-first Vulkan graphics library with a native C++ core and a Python API"
 readme = "README.md"
 requires-python = ">=3.12"

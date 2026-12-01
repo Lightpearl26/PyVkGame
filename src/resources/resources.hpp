@@ -44,13 +44,17 @@ VkFormat to_vk(TextureFormat format) noexcept;
 /// into any target.
 constexpr VkFormat kTargetFormat = VK_FORMAT_R8G8B8A8_SRGB;
 
+/// Format of every depth target. Shaders sample it as a single float (pvk_textures[index]).
+constexpr VkFormat kDepthFormat = VK_FORMAT_D32_SFLOAT;
+
 struct TextureInfo {
     std::uint32_t width = 0;
     std::uint32_t height = 0;
-    TextureFormat format = TextureFormat::Rgba8Srgb;
+    TextureFormat format = TextureFormat::Rgba8Srgb;  ///< R32Float for depth targets
     std::uint32_t index = 0;  ///< Position in the bindless texture table.
     bool render_target = false;
     bool storage = false;  ///< writable from compute (pvk_images[index]); layout GENERAL
+    bool depth = false;    ///< depth target (format kDepthFormat), attached by set_target
 };
 
 /// Internal access to a texture's Vulkan objects (renderer only).
@@ -84,6 +88,9 @@ public:
                           const std::uint8_t* pixels, std::size_t row_stride = 0);
     /// A texture that can also be drawn into (format kTargetFormat), cleared to transparent.
     Handle create_render_target(std::uint32_t width, std::uint32_t height);
+    /// A depth buffer (format kDepthFormat) passes attach with a render target; shaders can
+    /// sample it afterwards. Cleared to 1.0.
+    Handle create_depth_target(std::uint32_t width, std::uint32_t height);
     /// A texture compute shaders can write (pvk_images[index]) and anything can sample.
     /// Cleared to zero. Needs Context::storage_images().
     Handle create_storage_texture(std::uint32_t width, std::uint32_t height, TextureFormat format);
@@ -156,7 +163,7 @@ private:
     };
     struct Upload {
         Handle texture;
-        GpuBuffer staging;  ///< Empty → clear to transparent.
+        GpuBuffer staging;  ///< Empty → clear to transparent (depth targets: to 1.0).
         VkOffset2D offset{0, 0};
         VkExtent2D extent{0, 0};  ///< {0,0} → whole texture
     };
@@ -168,7 +175,7 @@ private:
     };
     Handle create_texture_impl(std::uint32_t width, std::uint32_t height, TextureFormat format,
                                const std::uint8_t* pixels, std::size_t row_stride,
-                               bool render_target, bool storage);
+                               bool render_target, bool storage, bool depth = false);
     /// Make room in the texture table: free slots the GPU is done with, waiting for it if
     /// released textures still hold slots. Throws when the table is really full.
     void reserve_texture_slot();

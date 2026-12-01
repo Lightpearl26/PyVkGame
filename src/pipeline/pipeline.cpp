@@ -78,6 +78,26 @@ VkPrimitiveTopology to_vk(Topology t) {
     return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 }
 
+VkCullModeFlags to_vk(CullMode c) {
+    switch (c) {
+        case CullMode::None: return VK_CULL_MODE_NONE;
+        case CullMode::Back: return VK_CULL_MODE_BACK_BIT;
+        case CullMode::Front: return VK_CULL_MODE_FRONT_BIT;
+    }
+    return VK_CULL_MODE_NONE;
+}
+
+VkCompareOp to_vk(CompareOp op) {
+    switch (op) {
+        case CompareOp::Less: return VK_COMPARE_OP_LESS;
+        case CompareOp::LessOrEqual: return VK_COMPARE_OP_LESS_OR_EQUAL;
+        case CompareOp::Greater: return VK_COMPARE_OP_GREATER;
+        case CompareOp::GreaterOrEqual: return VK_COMPARE_OP_GREATER_OR_EQUAL;
+        case CompareOp::Always: return VK_COMPARE_OP_ALWAYS;
+    }
+    return VK_COMPARE_OP_LESS_OR_EQUAL;
+}
+
 }  // namespace
 
 std::vector<PushConstantMember> merge_push_constants(
@@ -137,7 +157,7 @@ VkPipeline build_graphics_pipeline(VkDevice device, VkPipelineCache cache, VkPip
     VkPipelineRasterizationStateCreateInfo raster{};
     raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     raster.polygonMode = VK_POLYGON_MODE_FILL;
-    raster.cullMode = VK_CULL_MODE_NONE;
+    raster.cullMode = to_vk(desc.cull);
     raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     raster.lineWidth = 1.0f;
     VkPipelineMultisampleStateCreateInfo msaa{};
@@ -145,6 +165,12 @@ VkPipeline build_graphics_pipeline(VkDevice device, VkPipelineCache cache, VkPip
     msaa.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
     VkPipelineDepthStencilStateCreateInfo depth{};
     depth.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    if (desc.depth_format != VK_FORMAT_UNDEFINED && (desc.depth_test || desc.depth_write)) {
+        // Writes only happen with the test enabled: a write-only pipeline always passes.
+        depth.depthTestEnable = VK_TRUE;
+        depth.depthWriteEnable = desc.depth_write ? VK_TRUE : VK_FALSE;
+        depth.depthCompareOp = desc.depth_test ? to_vk(desc.depth_compare) : VK_COMPARE_OP_ALWAYS;
+    }
     const VkPipelineColorBlendAttachmentState attachment = blend_state(desc.blend);
     VkPipelineColorBlendStateCreateInfo blend{};
     blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
@@ -160,6 +186,7 @@ VkPipeline build_graphics_pipeline(VkDevice device, VkPipelineCache cache, VkPip
     rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
     rendering.colorAttachmentCount = 1;
     rendering.pColorAttachmentFormats = &desc.color_format;
+    rendering.depthAttachmentFormat = desc.depth_format;
 
     VkGraphicsPipelineCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;

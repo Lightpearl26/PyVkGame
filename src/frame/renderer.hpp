@@ -62,6 +62,17 @@ struct Capture {
     std::vector<std::uint8_t> rgba;
 };
 
+/// Fixed-function state of a user graphics pipeline (Renderer::create_pipeline).
+struct PipelineOptions {
+    BlendMode blend = BlendMode::Alpha;
+    Topology topology = Topology::Triangles;
+    /// Either one makes the pipeline need a depth target (set_target(target, depth)).
+    bool depth_test = false;
+    bool depth_write = false;
+    CompareOp depth_compare = CompareOp::LessOrEqual;
+    CullMode cull = CullMode::None;
+};
+
 /// One step of the post-processing chain applied to the canvas before presenting.
 struct PostEffect {
     Handle pipeline;  ///< fullscreen effect pipeline
@@ -96,9 +107,13 @@ public:
     [[nodiscard]] bool in_frame() const noexcept { return in_frame_; }
 
     // ---- targets -------------------------------------------------------------
-    /// Draw into `target` (a render-target texture), or the canvas when null.
-    void set_target(Handle target);
+    /// Draw into `target` (a render-target texture), or the canvas when null. `depth` (a
+    /// depth target of the same size, or null) is attached to the passes that follow;
+    /// `clear_depth` clears it right away.
+    void set_target(Handle target, Handle depth = {},
+                    std::optional<float> clear_depth = std::nullopt);
     [[nodiscard]] Handle target() const noexcept { return target_; }
+    [[nodiscard]] Handle depth_target() const noexcept { return depth_target_; }
     /// Clear the current target to `color` (sRGB).
     void clear_target(const Color& color);
     [[nodiscard]] Handle canvas() const noexcept { return canvas_; }
@@ -120,10 +135,15 @@ public:
     /// Graphics pipeline drawing into render targets. `vertex` null → fullscreen triangle.
     /// Pipelines built from shader files are rebuilt by reload_shaders() when a file changes.
     Handle create_pipeline(std::shared_ptr<const ShaderModule> fragment,
-                           std::shared_ptr<const ShaderModule> vertex, BlendMode blend,
-                           Topology topology, const std::string& name);
+                           std::shared_ptr<const ShaderModule> vertex,
+                           const PipelineOptions& options, const std::string& name);
     Handle create_compute_pipeline(std::shared_ptr<const ShaderModule> compute,
                                    const std::string& name);
+    /// Fullscreen effect pipeline (fullscreen triangle + `fragment`). Unlike a plain pipeline,
+    /// an effect also runs in a pass with a depth target, through a variant built on first use
+    /// that neither tests nor writes depth.
+    Handle create_effect(std::shared_ptr<const ShaderModule> fragment, BlendMode blend,
+                         const std::string& name);
     /// Rebuild pipelines whose shader files (or includes) changed. Returns how many were
     /// rebuilt; failures keep the previous pipeline and are listed in shader_errors().
     std::size_t reload_shaders();
@@ -244,6 +264,8 @@ private:
     struct Command {
         CommandKind kind = CommandKind::Draw;
         Handle handle;                          ///< pipeline, or target for SetTarget
+        Handle depth;                           ///< SetTarget: depth target (null = none)
+        std::optional<float> clear_depth;       ///< SetTarget: clear the depth target
         std::array<std::uint32_t, 3> counts{};  ///< draw: vertices, instances, first vertex
         std::array<std::uint8_t, 128> push{};
         std::uint32_t push_size = 0;
@@ -257,12 +279,19 @@ private:
         std::uint32_t label = 0;  ///< PushLabel: index into labels_
     };
     struct PassState;
+    /// An effect pipeline and its depth-pass variant (null until first needed).
+    struct EffectSource {
+        Handle pipeline;
+        std::shared_ptr<const ShaderModule> fragment;
+        PipelineOptions options;
+        std::string name;
+        Handle depth_variant;
+    };
     struct Recipe {
         Handle pipeline;
         bool compute = false;
         std::shared_ptr<const ShaderModule> vertex, fragment;  ///< fragment = compute shader
-        BlendMode blend = BlendMode::Alpha;
-        Topology topology = Topology::Triangles;
+        PipelineOptions options;
         std::string name;
         std::map<std::filesystem::path, std::filesystem::file_time_type> watched;
         std::string error;
@@ -278,7 +307,16 @@ private:
     void rebuild_swapchain();
     void ensure_canvas();
     void ensure_builtin_pipelines();
+    /// Build the sprite pipelines (one per blend mode) for passes with or without depth.
+    void ensure_sprite_pipelines(bool depth);
+    /// The pipeline an effect draws with in the current pass (its depth variant in a depth pass).
+    Handle effect_pipeline_for_pass(Handle pipeline);
+    void prune_effects();
+    /// Rebuild an effect's depth variant after its pipeline was hot-reloaded.
+    void reload_effect_variant(Handle pipeline, const std::shared_ptr<const ShaderModule>& fragment);
     Command make_command(Handle pipeline, bool compute, std::span<const std::uint8_t> push);
+    /// The pipeline's depth format must match the current pass (depth target or none).
+    void require_depth_match(const Pipeline& pipeline) const;
     void require_frame(const char* what) const;
     void record_passes(VkCommandBuffer cmd, VkDeviceAddress sprite_address);
     /// Apply post effects to the canvas; returns the texture the present pass should show.
@@ -310,8 +348,9 @@ private:
     std::vector<Command> commands_;
     std::size_t sprite_count_ = 0;  ///< sprites written into this frame's instance buffer
 
-    // Built-in pipelines: sprites (one per blend mode) and the present pass.
-    std::array<Handle, 5> sprite_pipelines_{};
+    // Built-in pipelines: sprites (one per blend mode, for passes without [0] and with [1] a
+    // depth target; the depth ones neither test nor write depth) and the present pass.
+    std::array<std::array<Handle, 5>, 2> sprite_pipelines_{};
     Handle present_pipeline_;
     VkFormat present_format_ = VK_FORMAT_UNDEFINED;
 
@@ -320,6 +359,7 @@ private:
     std::vector<PostEffect> post_effects_;
     std::vector<std::string> labels_;
     std::vector<Recipe> recipes_;
+    std::vector<EffectSource> effects_;
     bool auto_reload_ = false;
     double last_reload_check_ = 0.0;
     int label_depth_ = 0;
@@ -329,6 +369,7 @@ private:
     Filter scale_filter_ = Filter::Linear;
 
     Handle target_;  ///< null → canvas
+    Handle depth_target_;  ///< null → passes have no depth attachment
     Camera camera_;
     BlendMode sprite_blend_ = BlendMode::Alpha;
     FrameStats stats_;

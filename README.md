@@ -10,6 +10,8 @@ Vulkan 1.3; the API is Python (nanobind bindings).
 > app loop; plus post-processing effects, compute shaders writing textures, shader hot
 > reload and optional Slang/HLSL front ends. **M6:** ray queries (2D lights and shadows) and
 > an optional NVIDIA Streamline module (Reflex low latency + DLSS Super Resolution, Windows).
+> **0.3.0:** depth targets and depth/cull pipeline options, for 3D scenes such as a diorama
+> map, with sprites, text and effects drawn in the same pass.
 > The original pure-Python prototype (0.1) is on `main`.
 
 ## Documentation
@@ -82,6 +84,7 @@ Demos (each accepts `--frames N` to quit automatically):
 
 - `python examples/overload/main.py`: **Overload**, a neon bullet-hell built as a stress test. Endless waves load every system at once: numpy-simulated bullets (two sprites each), GPU particles moved by a compute shader, lights with ray-traced shadows cast by every enemy and rock (the ray scene is rebuilt every frame), a trail feedback loop between two render targets, damage numbers and a post chain. Page Up/Down raise the overdrive (a load multiplier), F3 shows the timings. `--stress [DIM ...]` turns it into a benchmark: the game plays itself, a ladder raises one load at a time (`sprites`, `raw_sprites`, `buffer_sprites`, `particles`, `draw_calls`, `text`, `lights`, `occluders`, `targets`, `effects`, `churn`) until the frame rate drops under `--threshold` (60 FPS), capacity probes (`textures`, `glyphs`, `buffer`) look for the hard limits, and a report lands in `reports/overload/<date>/` (Markdown and JSON). `--particle-memory shared` puts the particles back in `SHARED` memory to compare. See [Stress test results](#stress-test-results-overload).
 
+- `python examples/diorama.py`: a small 3D diorama (boxes and standing cut-out cards) drawn with a depth target and an oblique camera matrix in push constants; the text overlay is drawn in the same depth pass. Arrows or WASD move the hero card behind and in front of the boxes, Page Up/Down tilt the camera. `--screenshot out.png` (with `--frames N`) saves the last frame.
 - `python examples/lights2d.py`: 2D lights with soft ray-traced shadows in a small dungeon; the mouse carries a light (needs ray queries).
 - `python examples/effects.py`: a compute-shader game of life drawn under moving sprites, then colour grading and a CRT effect. Shaders hot-reload: edit `examples/shaders/*.frag` or `life.comp` while it runs.
 - `python examples/square.py`: the prototype's square demo on `App`. Move with keyboard, gamepad (analog) or mouse; it also shows text input and the last device used.
@@ -246,6 +249,53 @@ renderer.draw_sprite(minimap, 1640, 24)
 Any pipeline can draw into any target, because they all use the same format (RGBA8 sRGB).
 Layout transitions between passes are automatic. Drawing a target into itself raises an
 error.
+
+### Depth (0.3.0)
+
+Custom pipelines can test and write a depth buffer, for 3D scenes (a diorama map, boxes and
+standing cards) drawn with your own vertex shader and camera matrix:
+
+```python
+depth = renderer.create_depth_target(1920, 1080)       # D32_SFLOAT, starts cleared to 1.0
+boxes = renderer.create_pipeline("box.frag", "box.vert", depth_test=True, depth_write=True,
+                                 depth_compare=pv.CompareOp.LESS_OR_EQUAL,
+                                 cull=pv.CullMode.BACK)
+assert boxes.depth
+
+renderer.set_target(None, depth=depth, clear_depth=1.0)  # the canvas, with depth
+renderer.draw(boxes, 36, push={"view_proj": matrix, ...})
+renderer.draw_text(font, "HUD", 20, 20)                # built-ins ignore depth: on top
+renderer.set_target(None)                              # later passes have no depth
+```
+
+- **Depth targets.** `create_depth_target(width, height)` returns a `Texture` (format
+  `R32F` as shaders see it, `render_target` false). It must have the size of the colour
+  target it goes with (the canvas size for `set_target(None, depth=...)`), otherwise
+  `set_target` raises.
+- **`set_target(target, depth=None, clear_depth=None)`** attaches `depth` to the passes that
+  follow, until the next `set_target`. `clear_depth` (0 to 1) clears it right away, even if
+  nothing is drawn; it needs a depth target. Without `clear_depth` the depth buffer keeps its
+  content (several passes can share it).
+- **Pipeline options.** `create_pipeline(..., depth_test=False, depth_write=False,
+  depth_compare=CompareOp.LESS_OR_EQUAL, cull=CullMode.NONE)`. `depth_test` or `depth_write`
+  makes the pipeline a depth pipeline (`Pipeline.depth` is true): it can only draw while a
+  depth target is set, and a plain pipeline can't draw while one is set (both raise a clear
+  `PyVkGameError` naming the pipeline). Write without test is allowed (the depth buffer then
+  records the last draw). `CompareOp`: `LESS`, `LESS_OR_EQUAL`, `GREATER`,
+  `GREATER_OR_EQUAL`, `ALWAYS`. `CullMode`: `NONE`, `BACK`, `FRONT`; front faces are
+  counter-clockwise in framebuffer coordinates (y down), so keep that in mind when your
+  matrix flips an axis. Hot reload keeps all of these options.
+- **Built-ins in a depth pass.** Sprites (`draw_sprite`, `draw_sprites`, from an array or a
+  `Buffer`), shapes, text and effects (`apply`) also draw in a pass with a depth target.
+  They neither test nor write depth: they cover whatever was drawn before them, in
+  submission order, so a HUD drawn last stays on top. Each uses a variant of its pipeline
+  built on first use for the depth format (effects follow hot reload). Post effects run on
+  the canvas after the frame, without depth.
+- **Sampling depth.** Once its pass is over, a depth target is a regular bindless texture
+  (`pvk_textures[depth.index]`, one float in `.r`): use `texelFetch` or `Filter.NEAREST`,
+  because Vulkan does not guarantee linear filtering of D32 float. Sampling it while it is
+  attached to the current pass is undefined behaviour; an effect that reads the depth target
+  of its own pass raises. `Texture.update` refuses depth targets.
 
 ### Ray queries (M6)
 
@@ -528,8 +578,10 @@ default), interleaved with sprites in submission order.
 | `pyvkgame.raytracing` | `wall_segments(segments, depth)`, `wall_boxes(rects, depth)`, `translation(x, y, z)` |
 | `Effect` | `effect[name] = value`, `params`, `filter`, `pipeline`, `push_constants` |
 | `Texture` (M5) | `format`, `render_target`, `storage` |
+| `Renderer` (0.3.0, depth) | `create_depth_target(w, h)`, `set_target(target \| None, depth=None, clear_depth=None)`, `create_pipeline(..., depth_test, depth_write, depth_compare, cull)` |
+| `Pipeline` (0.3.0) | `depth` (true when it tests or writes depth) |
 | `pyvkgame.compilers` | `enable(renderer)`, `find_slangc()`, `find_dxc()`, `slang_compiler(path)`, `hlsl_compiler(path)`, `INCLUDE_DIR`, `CompilerError` |
-| Enums and constants | `TextureFormat` (RGBA8_SRGB, RGBA8, RGBA16F, RGBA32F, R32F), `BlendMode` (NONE, ALPHA, PREMULTIPLIED, ADDITIVE, MULTIPLY), `ScaleMode` (FIT, INTEGER, STRETCH, DLSS), `ReflexMode` (OFF, LOW_LATENCY, BOOST), `DlssQuality` (ULTRA_PERFORMANCE, PERFORMANCE, BALANCED, QUALITY, DLAA), `TextAlign`, `Topology`, `ShaderStage`, `Filter`, `Wrap`, `sampler_index(filter, wrap)`, `WHITE_TEXTURE`, `MISSING_TEXTURE` |
+| Enums and constants | `TextureFormat` (RGBA8_SRGB, RGBA8, RGBA16F, RGBA32F, R32F), `BlendMode` (NONE, ALPHA, PREMULTIPLIED, ADDITIVE, MULTIPLY), `ScaleMode` (FIT, INTEGER, STRETCH, DLSS), `ReflexMode` (OFF, LOW_LATENCY, BOOST), `DlssQuality` (ULTRA_PERFORMANCE, PERFORMANCE, BALANCED, QUALITY, DLAA), `TextAlign`, `Topology`, `CompareOp` (LESS, LESS_OR_EQUAL, GREATER, GREATER_OR_EQUAL, ALWAYS), `CullMode` (NONE, BACK, FRONT), `ShaderStage`, `Filter`, `Wrap`, `sampler_index(filter, wrap)`, `WHITE_TEXTURE`, `MISSING_TEXTURE` |
 
 Type stubs (`_core.pyi`) are generated at build time, so editors and mypy see the whole API.
 | `Window` (M4) | `keyboard`, `mouse`, `gamepad(i)`, `gamepads`, `events`, `gamepad_deadzone`, `focused`, `cursor_mode`, `clipboard`, `cancel_close()`, `inject_key/text/mouse_button/mouse_move/scroll/focus`, `set_virtual_gamepad`, `clear_virtual_gamepad` |
@@ -640,7 +692,7 @@ Native core modules:
 | `resources/resources` | Textures, buffers, samplers, bindless descriptor set, uploads, pipelines, pipeline cache |
 | `resources/image_loader` | stb_image decoding to RGBA8 |
 | `shader/*` | Compiler interface, glslang plugin (includes, defines, dependency tracking), external compiler registry, SPIR-V disk cache, SPIRV-Reflect reflection, layout checks |
-| `pipeline/pipeline` | Graphics (dynamic rendering, blend modes) and compute pipeline builder |
+| `pipeline/pipeline` | Graphics (dynamic rendering, blend modes, depth format, depth test/write/compare, culling) and compute pipeline builder |
 | `render2d/scaling` | Logical size → window viewport (fit / integer / stretch), coordinate mapping |
 | `render2d/sprite_batch` | 64-byte sprite records, per-frame host-mapped instance buffers written in place |
 | `render2d/font` | FreeType faces, on-demand glyph atlas pages, kerning, wrapping, alignment |
@@ -662,6 +714,7 @@ compiled to SPIR-V at build time and embedded, along with `shaders/include/pyvkg
 | M4 ✅ | Input (gamepad, text, action map), app loop |
 | M5 ✅ | Effects and post chain, compute with storage textures in submission order, hot reload, Slang and HLSL plugins |
 | M6 ✅ | Ray queries (acceleration structures, 2D shadows and line of sight); optional NVIDIA Streamline module: Reflex + DLSS Super Resolution |
+| 0.3.0 ✅ | Depth targets, depth test/write/compare and culling for custom pipelines; sprites, shapes, text and effects in depth passes; `examples/diorama.py` |
 | Later | Per-sprite motion vectors for DLSS; HUD drawn after upscaling; the audio library, then the game (Heritage of Alkya) |
 
 ## Stress test results (Overload)
@@ -735,6 +788,13 @@ Capacity probes:
 
 - Only one `Renderer` per process for now.
 - Sprites are drawn in submission order: sort them yourself (e.g. by y) when depth matters.
+  In a pass with a depth target, sprites, shapes, text and effects still ignore depth
+  (no test, no write); draw 3D cut-outs with your own depth pipeline instead.
+- Depth: one format (`D32_SFLOAT`), no stencil, no depth bias, no MSAA. A depth target
+  can't be a colour target, and linear filtering of it is not guaranteed by Vulkan: sample
+  it with `texelFetch` or `Filter.NEAREST`. Sampling a depth target while it is attached to
+  the current pass is undefined behaviour. When the device lacks
+  `separateDepthStencilLayouts`, the depth-stencil layout is used instead (same behaviour).
 - If a font atlas has to grow in the middle of a frame, glyphs drawn earlier in that frame
   can show their old atlas for one frame. Call `font.preload(...)` to avoid it.
 

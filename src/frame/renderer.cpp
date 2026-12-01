@@ -249,6 +249,10 @@ void Renderer::ensure_builtin_pipelines() {
         desc.color_format = swapchain_->format();
         desc.blend = BlendMode::None;
         present_pipeline_ = resources_->create_graphics_pipeline(desc, "<builtin>/present");
+        if (!present_alpha_pipeline_.is_null()) resources_->destroy_pipeline(present_alpha_pipeline_);
+        desc.blend = BlendMode::Alpha;
+        present_alpha_pipeline_ =
+            resources_->create_graphics_pipeline(desc, "<builtin>/present (ui layer)");
         present_format_ = swapchain_->format();
     }
 }
@@ -1164,8 +1168,29 @@ Handle Renderer::record_post_effects(VkCommandBuffer cmd) {
     return source;
 }
 
+void Renderer::set_ui_layer(Handle target) {
+    if (!context_) throw Error("Renderer is closed");
+    if (!target.is_null()) {
+        const TextureInfo* info = resources_->texture_info(target);
+        if (info == nullptr) throw Error("UI layer texture was released");
+        if (!info->render_target)
+            throw Error("The UI layer must be a render target (create_render_target)");
+    }
+    ui_layer_ = target;
+}
+
 void Renderer::record_present(VkCommandBuffer cmd, VkImage image, VkImageView view,
                               VkExtent2D extent, Handle shown, Filter filter) {
+    // The UI layer is sampled by the window pass: it must be readable (a target never drawn
+    // into this frame may still be in its initial layout).
+    std::optional<TextureAccess> ui;
+    if (!ui_layer_.is_null()) ui = resources_->texture_access(ui_layer_);
+    if (ui && *ui->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        image_barrier(cmd, ui->image, *ui->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        *ui->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
     image_barrier(cmd, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
                   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -1198,11 +1223,21 @@ void Renderer::record_present(VkCommandBuffer cmd, VkImage image, VkImageView vi
                                 0, 1, &set, 0, nullptr);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                           resources_->pipeline(present_pipeline_)->handle);
-        const std::uint32_t push[2] = {canvas->index, sampler_index(filter, Wrap::Clamp)};
+        const std::uint32_t push[3] = {canvas->index, sampler_index(filter, Wrap::Clamp), 0};
         vkCmdPushConstants(cmd, resources_->pipeline_layout(), VK_SHADER_STAGE_ALL, 0, sizeof push,
                            push);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         ++stats_.draw_calls;
+        if (ui) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              resources_->pipeline(present_alpha_pipeline_)->handle);
+            const std::uint32_t ui_push[3] = {ui->info->index,
+                                              sampler_index(scale_filter_, Wrap::Clamp), 1};
+            vkCmdPushConstants(cmd, resources_->pipeline_layout(), VK_SHADER_STAGE_ALL, 0,
+                               sizeof ui_push, ui_push);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+            ++stats_.draw_calls;
+        }
     }
     vkCmdEndRendering(cmd);
     ++stats_.passes;

@@ -408,6 +408,30 @@ void bind_renderer_2d(nb::class_<pvk::Renderer>& cls) {
             "Canvas size the game draws in. Set None to follow the window size.")
         .def_prop_ro("fixed_logical_size", &pvk::Renderer::fixed_logical_size)
         .def_prop_rw("scale_mode", &pvk::Renderer::scale_mode, &pvk::Renderer::set_scale_mode)
+        .def(
+            "set_ui_layer",
+            [](pvk::Renderer& r, nb::handle target) {
+                pvk::Handle handle;
+                if (!target.is_none()) {
+                    PyTexture& t = nb::cast<PyTexture&>(target);
+                    (void)t.info();
+                    handle = t.handle;
+                }
+                r.set_ui_layer(handle);
+                nb::find(&r).attr("_ui_layer") = target.is_none() ? nb::none() : nb::borrow(target);
+            },
+            "target"_a.none(),
+            "Draw this render target over the window after the canvas is scaled (and upscaled "
+            "by DLSS or UPSCALE), with alpha blending and scale_filter: the UI never goes "
+            "through the upscaler. It is not cleared for you. None removes it.")
+        .def_prop_ro(
+            "ui_layer",
+            [](pvk::Renderer& r) -> nb::object {
+                nb::object self = nb::find(&r);
+                if (r.ui_layer().is_null() || !nb::hasattr(self, "_ui_layer")) return nb::none();
+                return self.attr("_ui_layer");
+            },
+            "The render target given to set_ui_layer(), or None.")
         .def_prop_rw("scale_filter", &pvk::Renderer::scale_filter, &pvk::Renderer::set_scale_filter,
                      "Filter used when scaling the canvas into the window.")
         .def_prop_rw(

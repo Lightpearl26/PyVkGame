@@ -182,6 +182,10 @@ public:
     [[nodiscard]] std::pair<std::uint32_t, std::uint32_t> logical_size() const noexcept;
     [[nodiscard]] bool fixed_logical_size() const noexcept { return logical_size_.has_value(); }
     void set_logical_size(std::optional<std::pair<std::uint32_t, std::uint32_t>> size);
+    /// A render target drawn over the window after the canvas is scaled (and upscaled by
+    /// DLSS), with alpha blending: the UI stays out of the upscaler. Null removes it.
+    void set_ui_layer(Handle target);
+    [[nodiscard]] Handle ui_layer() const noexcept { return ui_layer_; }
     [[nodiscard]] ScaleMode scale_mode() const noexcept { return scale_mode_; }
     void set_scale_mode(ScaleMode mode) noexcept { scale_mode_ = mode; }
     [[nodiscard]] Filter scale_filter() const noexcept { return scale_filter_; }
@@ -352,6 +356,8 @@ private:
     // depth target; the depth ones neither test nor write depth) and the present pass.
     std::array<std::array<Handle, 5>, 2> sprite_pipelines_{};
     Handle present_pipeline_;
+    Handle present_alpha_pipeline_;  ///< the UI layer, alpha-blended over the scaled canvas
+    Handle ui_layer_;                ///< composited after scaling and DLSS (null = none)
     VkFormat present_format_ = VK_FORMAT_UNDEFINED;
 
     Handle canvas_;

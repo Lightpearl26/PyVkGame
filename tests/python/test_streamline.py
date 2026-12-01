@@ -223,3 +223,73 @@ def test_dlss_follows_window_size_changes(sl_window):
         assert r.validation_errors == 0
     finally:
         r.close()
+
+
+@gui
+def test_motion_view_proj_properties(renderer):
+    assert renderer.motion_view_proj is None
+    assert renderer.motion_depth is None
+    m = np.arange(16, dtype=np.float32).reshape(4, 4)
+    renderer.motion_view_proj = m
+    np.testing.assert_array_equal(renderer.motion_view_proj, m)
+    renderer.motion_view_proj = m.flatten().tolist()  # a flat sequence, row-major
+    np.testing.assert_array_equal(renderer.motion_view_proj, m)
+    with pytest.raises(ValueError):
+        renderer.motion_view_proj = np.zeros((3, 4))
+    depth = renderer.create_depth_target(32, 32)
+    renderer.motion_depth = depth
+    assert renderer.motion_depth is depth
+    with pytest.raises(pv.PyVkGameError):
+        renderer.motion_depth = renderer.create_render_target(32, 32)
+    renderer.motion_view_proj = None
+    renderer.motion_depth = None
+    assert renderer.motion_view_proj is None and renderer.motion_depth is None
+    assert renderer.dlss_motion_source == "camera"
+
+
+def perspective(t):
+    """A camera looking down at a ground plane, sliding east: clip = M @ (x, y, z, 1)."""
+    f, near, far = 1.0 / np.tan(np.radians(30) / 2), 1.0, 2000.0
+    proj = np.array([[f / (16 / 9), 0, 0, 0], [0, f, 0, 0],
+                     [0, 0, far / (far - near), -far * near / (far - near)], [0, 0, 1, 0]])
+    eye = np.array([160.0 + t, 400.0, 300.0])
+    fwd = np.array([0.0, -0.6, -0.8])
+    right = np.array([1.0, 0.0, 0.0])
+    down = np.cross(right, fwd)
+    view = np.identity(4)
+    view[0, :3], view[1, :3], view[2, :3] = right, down, fwd
+    view[:3, 3] = -view[:3, :3] @ eye
+    return (proj @ view).astype(np.float32)
+
+
+@gui
+def test_dlss_with_a_3d_view_proj(sl_window):
+    r = streamline_renderer(sl_window, logical_size=(320, 180), scale_mode=ScaleMode.DLSS)
+    try:
+        if not r.dlss_available:
+            pytest.skip(f"DLSS unavailable: {r.streamline_error}")
+        depth = r.create_depth_target(320, 180)
+
+        def draw(rr, i):
+            rr.set_target(None, depth=depth, clear_depth=0.5)
+            scene(rr, i)
+            rr.set_target(None)
+            rr.motion_view_proj = perspective(float(i))
+            rr.motion_depth = depth
+
+        frames(sl_window, r, 30, draw)
+        assert r.dlss_active, r.dlss_status
+        assert r.dlss_motion_source == "view_proj"
+        small = r.create_depth_target(64, 64)
+
+        def wrong_size(rr, i):
+            scene(rr, i)
+            rr.motion_view_proj = perspective(float(i))
+            rr.motion_depth = small
+
+        frames(sl_window, r, 3, wrong_size)
+        assert r.dlss_active
+        assert r.dlss_motion_source == "camera"
+        assert r.validation_errors == 0
+    finally:
+        r.close()

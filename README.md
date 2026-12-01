@@ -622,6 +622,24 @@ Type stubs (`_core.pyi`) are generated at build time, so editors and mypy see th
 Errors raise `pyvkgame.PyVkGameError` (a `RuntimeError`).
 Only one `Renderer` can exist at a time for now.
 
+
+#### Motion vectors in 3D (0.4.0)
+
+A 3D scene (a diorama, block maps) gives DLSS its camera as a view-projection matrix and the
+depth target it was drawn with. Each canvas pixel is reprojected with its depth into the
+previous frame, so the vectors are exact for everything static in the world:
+
+```python
+depth = renderer.create_depth_target(*renderer.logical_size)
+# each frame, after drawing the world with that depth target
+renderer.motion_view_proj = view_proj      # 4x4, clip = M @ (x, y, z, 1), depth 0..1
+renderer.motion_depth = depth
+```
+
+`renderer.dlss_motion_source` tells which vectors the last frame used (`"view_proj"` or
+`"camera"`). A depth target of another size than the canvas falls back to the 2D camera.
+Switching between the two drops the DLSS history.
+
 ### Environment variables
 
 | Variable | Effect |
@@ -738,7 +756,7 @@ compiled to SPIR-V at build time and embedded, along with `shaders/include/pyvkg
 | M5 ✅ | Effects and post chain, compute with storage textures in submission order, hot reload, Slang and HLSL plugins |
 | M6 ✅ | Ray queries (acceleration structures, 2D shadows and line of sight); optional NVIDIA Streamline module: Reflex + DLSS Super Resolution |
 | 0.3.0 ✅ | Depth targets, depth test/write/compare and culling for custom pipelines; sprites, shapes, text and effects in depth passes; `examples/diorama.py` |
-| 0.4.0 (in progress) | File paths with any Unicode characters on Windows; UI layer drawn after scaling and DLSS (`set_ui_layer`) |
+| 0.4.0 (in progress) | File paths with any Unicode characters on Windows; UI layer drawn after scaling and DLSS (`set_ui_layer`); DLSS motion vectors from a 3D view-projection and depth (`motion_view_proj`, `motion_depth`) |
 | Later | Per-sprite motion vectors for DLSS; HUD drawn after upscaling; the audio library, then the game (Heritage of Alkya) |
 
 ## Stress test results (Overload)

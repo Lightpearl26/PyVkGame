@@ -1,0 +1,34 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// DLSS motion vectors for a 3D scene: each canvas pixel is brought back to clip space with its
+// depth, reprojected by prev_view_proj * inverse(view_proj) (computed on the CPU), and the
+// vector previous - current is written in pixels. The depth is also copied into the DLSS
+// depth input.
+#include "pyvkgame.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant) uniform Push {
+    mat4 reproject;  // current NDC (x, y, depth, 1) -> previous clip
+    uint motion;     // storage texture (pvk_images index), RG = motion in pixels
+    uint depth_out;  // storage texture: DLSS depth input
+    uint depth_in;   // the game's depth target (pvk_textures index)
+    uint pad;
+    vec2 size;
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.size.x) || p.y >= int(pc.size.y)) return;
+    float depth = texelFetch(sampler2D(pvk_textures[nonuniformEXT(pc.depth_in)], pvk_samplers[0]),
+                             p, 0).r;
+    vec2 screen = vec2(p) + 0.5;
+    vec2 ndc = screen / pc.size * 2.0 - 1.0;
+    vec4 prev = pc.reproject * vec4(ndc, depth, 1.0);
+    vec2 motion = vec2(0.0);
+    if (abs(prev.w) > 1e-6) {
+        vec2 prev_screen = (prev.xy / prev.w * 0.5 + 0.5) * pc.size;
+        motion = prev_screen - screen;
+    }
+    imageStore(pvk_images[pc.motion], p, vec4(motion, 0.0, 0.0));
+    imageStore(pvk_images[pc.depth_out], p, vec4(depth, 0.0, 0.0, 0.0));
+}

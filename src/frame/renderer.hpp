@@ -233,6 +233,21 @@ public:
     /// Camera used for DLSS motion vectors. nullopt (default): the camera that drew the most
     /// sprites on the canvas this frame.
     void set_motion_camera(std::optional<Camera> camera) noexcept { motion_camera_ = camera; }
+    /// A 3D view-projection (row-major, clip = M * (x, y, z, 1), depth 0..1) for DLSS motion
+    /// vectors, used with motion_depth() instead of the 2D camera. Set it every frame.
+    void set_motion_view_proj(std::optional<std::array<float, 16>> m) noexcept {
+        motion_view_proj_ = m;
+    }
+    [[nodiscard]] std::optional<std::array<float, 16>> motion_view_proj() const noexcept {
+        return motion_view_proj_;
+    }
+    /// The depth target the scene was drawn with (canvas size), for motion_view_proj().
+    void set_motion_depth(Handle depth);
+    [[nodiscard]] Handle motion_depth() const noexcept { return motion_depth_; }
+    /// What the last DLSS motion vectors came from: "camera" or "view_proj".
+    [[nodiscard]] const char* dlss_motion_source() const noexcept {
+        return dlss_.source_3d ? "view_proj" : "camera";
+    }
     [[nodiscard]] std::optional<Camera> motion_camera() const noexcept { return motion_camera_; }
 
     [[nodiscard]] VkExtent2D swapchain_extent() const noexcept;
@@ -404,10 +419,15 @@ private:
         bool active = false;  ///< last frame was upscaled
         Camera prev_camera;
         bool has_prev = false;
+        std::array<float, 16> prev_view_proj{};
+        bool source_3d = false;  ///< the last motion vectors came from motion_view_proj
         std::string status = "scale_mode is not DLSS";
     } dlss_;
     Handle dlss_motion_pipeline_;
+    Handle dlss_motion3d_pipeline_;
     std::optional<Camera> motion_camera_;
+    std::optional<std::array<float, 16>> motion_view_proj_;
+    Handle motion_depth_;
     std::vector<std::pair<Camera, std::uint64_t>> canvas_cameras_;  ///< sprites per camera
 };
 

@@ -244,6 +244,13 @@ public:
     /// The depth target the scene was drawn with (canvas size), for motion_view_proj().
     void set_motion_depth(Handle depth);
     [[nodiscard]] Handle motion_depth() const noexcept { return motion_depth_; }
+    /// Moving sprites for the 3D motion vectors: `count` records of 8 floats in a buffer
+    /// (x0 y0 x1 y1 canvas pixels, depth, unused, mx my = previous - current pixels).
+    void set_motion_sprites(VkDeviceAddress address, std::uint32_t count) noexcept {
+        motion_sprites_ = address;
+        motion_sprite_count_ = address ? count : 0;
+    }
+    [[nodiscard]] std::uint32_t motion_sprite_count() const noexcept { return motion_sprite_count_; }
     /// What the last DLSS motion vectors came from: "camera" or "view_proj".
     [[nodiscard]] const char* dlss_motion_source() const noexcept {
         return dlss_.source_3d ? "view_proj" : "camera";
@@ -429,6 +436,8 @@ private:
     std::optional<Camera> motion_camera_;
     std::optional<std::array<float, 16>> motion_view_proj_;
     Handle motion_depth_;
+    VkDeviceAddress motion_sprites_ = 0;
+    std::uint32_t motion_sprite_count_ = 0;
     std::vector<std::pair<Camera, std::uint64_t>> canvas_cameras_;  ///< sprites per camera
 };
 

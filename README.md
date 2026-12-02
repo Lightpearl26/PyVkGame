@@ -644,6 +644,12 @@ renderer.motion_view_proj = view_proj      # 4x4, clip = M @ (x, y, z, 1), depth
 renderer.motion_depth = depth
 ```
 
+Characters and other sprites that move by themselves are given with
+`renderer.set_motion_sprites(buffer, count)`: `count` records of 8 float32 (x0, y0, x1, y1 in
+canvas pixels, the sprite's depth in NDC (its farthest point), unused, then mx, my = previous -
+current position in pixels). A pixel inside a rectangle and not farther than its sprite takes
+its motion, so DLSS follows walking characters instead of smearing them. Set it every frame.
+
 `renderer.dlss_motion_source` tells which vectors the last frame used (`"view_proj"` or
 `"camera"`). A depth target of another size than the canvas falls back to the 2D camera.
 Switching between the two drops the DLSS history.
@@ -764,6 +770,7 @@ compiled to SPIR-V at build time and embedded, along with `shaders/include/pyvkg
 | M5 ✅ | Effects and post chain, compute with storage textures in submission order, hot reload, Slang and HLSL plugins |
 | M6 ✅ | Ray queries (acceleration structures, 2D shadows and line of sight); optional NVIDIA Streamline module: Reflex + DLSS Super Resolution |
 | 0.3.0 ✅ | Depth targets, depth test/write/compare and culling for custom pipelines; sprites, shapes, text and effects in depth passes; `examples/diorama.py` |
+| 0.4.1 | Per-sprite motion vectors for DLSS (`set_motion_sprites`) |
 | 0.4.0 ✅ | `ScaleMode.UPSCALE` (own edge-adaptive upscaler); file paths with any Unicode characters on Windows; UI layer drawn after scaling and DLSS (`set_ui_layer`); DLSS motion vectors from a 3D view-projection and depth (`motion_view_proj`, `motion_depth`) |
 | Later | Per-sprite motion vectors for DLSS; HUD drawn after upscaling; the audio library, then the game (Heritage of Alkya) |
 
@@ -825,7 +832,7 @@ Capacity probes:
   - DLSS motion vectors only know the camera. Anything that moves on its own (sprites,
     particles), or stays put on screen while the camera moves (a HUD drawn on the canvas),
     gets wrong motion vectors and can ghost or smear. Draw the HUD in the UI layer
-    (`set_ui_layer`), which is composited after DLSS. Per-sprite velocity is planned.
+    (`set_ui_layer`), which is composited after DLSS. Moving sprites get their own motion with `set_motion_sprites`.
   - DLSS runs after the post-effect chain (effects run at canvas resolution), and only
     upscales: when the viewport is smaller than the canvas, the frame is drawn like `FIT`.
   - The interposer prints a line on stdout for every `sl.*.dll` it verifies

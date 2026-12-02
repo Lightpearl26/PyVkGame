@@ -1667,9 +1667,12 @@ Handle Renderer::record_dlss(VkCommandBuffer cmd, Handle shown, Filter& filter) 
         const Mat4 reproject = mat_mul(previous, mat_inverse(current));
         struct Motion3dPush {
             float reproject[16];  // column-major for GLSL
-            std::uint32_t motion, depth_out, depth_in, pad;
+            std::uint32_t motion, depth_out, depth_in, sprite_count;
             float size[2];
+            VkDeviceAddress sprites;
         } push{};
+        push.sprite_count = motion_sprite_count_;
+        push.sprites = motion_sprites_;
         for (int i = 0; i < 4; ++i)
             for (int j = 0; j < 4; ++j) push.reproject[j * 4 + i] = reproject[i * 4 + j];
         push.motion = motion->info->index;

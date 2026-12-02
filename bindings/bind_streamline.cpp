@@ -178,6 +178,37 @@ void bind_streamline(nb::module_& m, nb::class_<pvk::Renderer>& cls) {
             nb::arg("value").none(),
             "Depth target the scene was drawn with (the canvas size), read with "
             "motion_view_proj for DLSS motion vectors.")
+        .def(
+            "set_motion_sprites",
+            [](pvk::Renderer& r, nb::handle buffer, std::uint32_t count) {
+                nb::object self = nb::find(&r);
+                if (buffer.is_none()) {
+                    r.set_motion_sprites(0, 0);
+                    self.attr("_motion_sprites") = nb::none();
+                    return;
+                }
+                PyBuffer& b = nb::cast<PyBuffer&>(buffer);
+                const auto& info = b.get();
+                if (std::uint64_t(count) * 32u > info.size)
+                    throw nb::value_error("set_motion_sprites: count records of 32 bytes do not fit "
+                                          "in the buffer");
+                r.set_motion_sprites(info.address, count);
+                self.attr("_motion_sprites") = nb::make_tuple(nb::borrow(buffer), count);
+            },
+            "buffer"_a.none(), "count"_a = 0,
+            "Moving sprites for DLSS 3D motion vectors: `count` records of 8 float32 in `buffer`: "
+            "x0, y0, x1, y1 (canvas pixels), depth (NDC, the farthest of the sprite), unused, mx, my "
+            "(previous - current position, pixels). A pixel in a rectangle and not farther than its "
+            "sprite moves with it. Set it every frame; None removes them.")
+        .def_prop_ro(
+            "motion_sprites",
+            [](pvk::Renderer& r) -> nb::object {
+                nb::object self = nb::find(&r);
+                if (r.motion_sprite_count() == 0 || !nb::hasattr(self, "_motion_sprites"))
+                    return nb::none();
+                return self.attr("_motion_sprites");
+            },
+            "(buffer, count) given to set_motion_sprites(), or None.")
         .def_prop_ro("dlss_motion_source",
                      [](const pvk::Renderer& r) { return std::string(r.dlss_motion_source()); },
                      "What the last DLSS motion vectors came from: 'camera' or 'view_proj'.");

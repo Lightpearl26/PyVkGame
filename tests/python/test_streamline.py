@@ -293,3 +293,41 @@ def test_dlss_with_a_3d_view_proj(sl_window):
         assert r.validation_errors == 0
     finally:
         r.close()
+
+
+@gui
+def test_motion_sprites_properties(renderer):
+    assert renderer.motion_sprites is None
+    buf = renderer.create_buffer(8 * 4 * 4, memory=pv.BufferMemory.DYNAMIC)
+    renderer.set_motion_sprites(buf, 4)
+    assert renderer.motion_sprites == (buf, 4)
+    with pytest.raises(ValueError):
+        renderer.set_motion_sprites(buf, 5)  # 5 records do not fit in 128 bytes
+    renderer.set_motion_sprites(None, 0)
+    assert renderer.motion_sprites is None
+
+
+@gui
+def test_dlss_with_moving_sprites(sl_window):
+    r = streamline_renderer(sl_window, logical_size=(320, 180), scale_mode=ScaleMode.DLSS)
+    try:
+        if not r.dlss_available:
+            pytest.skip(f"DLSS unavailable: {r.streamline_error}")
+        depth = r.create_depth_target(320, 180)
+        sprites = r.create_buffer(8 * 4, memory=pv.BufferMemory.DYNAMIC)
+
+        def draw(rr, i):
+            rr.set_target(None, depth=depth, clear_depth=0.5)
+            scene(rr, 0)
+            rr.set_target(None)
+            sprites.write(np.array([100 + i, 60, 132 + i, 124, 0.6, 0, -1.0, 0.0], np.float32).tobytes())
+            rr.set_motion_sprites(sprites, 1)
+            rr.motion_view_proj = perspective(0.0)
+            rr.motion_depth = depth
+
+        frames(sl_window, r, 30, draw)
+        assert r.dlss_active, r.dlss_status
+        assert r.dlss_motion_source == "view_proj"
+        assert r.validation_errors == 0
+    finally:
+        r.close()

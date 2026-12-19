@@ -190,7 +190,7 @@ void bind_effects(nb::module_& m, nb::class_<pvk::Renderer>& cls) {
                         for (const auto& [k, v] : defines) d[k.c_str()] = v;
                         nb::object result;
                         try {
-                            result = holder->fn(path.string(), stage, d);
+                            result = holder->fn(pvk::utf8(path), stage, d);
                         } catch (nb::python_error& e) {
                             throw pvk::Error(e.what());
                         }

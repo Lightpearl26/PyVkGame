@@ -315,3 +315,29 @@ def test_released_texture_slots_are_reclaimed(window, renderer):
     assert renderer.texture_count == renderer.max_textures
     for t in again:
         t.release()
+
+
+def test_unicode_paths(window, renderer, tint_pipeline, tmp_path):
+    folder = tmp_path / "pokémon ポ"
+    folder.mkdir()
+    tga = folder / "é.tga"
+    tga.write_bytes(
+        bytes([0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0, 24, 0x20, 0, 0, 255, 255, 0, 0])
+    )
+    assert renderer.load_texture(tga).size == (2, 1)
+    assert renderer.load_texture(str(tga)).size == (2, 1)
+    frag = folder / "tint.frag"
+    frag.write_text(TINT_FRAG, encoding="utf-8")
+    assert renderer.load_shader(frag).stage == ShaderStage.FRAGMENT
+    assert renderer.create_pipeline(frag, blend=BlendMode.NONE) is not None
+    import shutil
+    for candidate in ("C:/Windows/Fonts/arial.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"):
+        try:
+            font = folder / "fonté.ttf"
+            shutil.copy(candidate, font)
+        except OSError:
+            continue
+        assert renderer.load_font(font, 12).size == 12
+        break
+    with pytest.raises(PyVkGameError, match="ポ"):
+        renderer.load_texture(folder / "absent.png")

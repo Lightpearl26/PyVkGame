@@ -25,12 +25,12 @@ ImageData finish(stbi_uc* pixels, int w, int h, const std::string& what) {
 
 ImageData load_image(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
-    if (!in) throw Error("Cannot open image file: " + path.string());
+    if (!in) throw Error("Cannot open image file: " + utf8(path));
     std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), {});
     int w = 0, h = 0, channels = 0;
     stbi_uc* pixels = stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h,
                                             &channels, 4);
-    return finish(pixels, w, h, path.string());
+    return finish(pixels, w, h, utf8(path));
 }
 
 ImageData decode_image(const std::uint8_t* data, std::size_t size) {

@@ -182,6 +182,10 @@ public:
     [[nodiscard]] std::pair<std::uint32_t, std::uint32_t> logical_size() const noexcept;
     [[nodiscard]] bool fixed_logical_size() const noexcept { return logical_size_.has_value(); }
     void set_logical_size(std::optional<std::pair<std::uint32_t, std::uint32_t>> size);
+    /// A render target drawn over the window after the canvas is scaled (and upscaled by
+    /// DLSS), with alpha blending: the UI stays out of the upscaler. Null removes it.
+    void set_ui_layer(Handle target);
+    [[nodiscard]] Handle ui_layer() const noexcept { return ui_layer_; }
     [[nodiscard]] ScaleMode scale_mode() const noexcept { return scale_mode_; }
     void set_scale_mode(ScaleMode mode) noexcept { scale_mode_ = mode; }
     [[nodiscard]] Filter scale_filter() const noexcept { return scale_filter_; }
@@ -229,6 +233,28 @@ public:
     /// Camera used for DLSS motion vectors. nullopt (default): the camera that drew the most
     /// sprites on the canvas this frame.
     void set_motion_camera(std::optional<Camera> camera) noexcept { motion_camera_ = camera; }
+    /// A 3D view-projection (row-major, clip = M * (x, y, z, 1), depth 0..1) for DLSS motion
+    /// vectors, used with motion_depth() instead of the 2D camera. Set it every frame.
+    void set_motion_view_proj(std::optional<std::array<float, 16>> m) noexcept {
+        motion_view_proj_ = m;
+    }
+    [[nodiscard]] std::optional<std::array<float, 16>> motion_view_proj() const noexcept {
+        return motion_view_proj_;
+    }
+    /// The depth target the scene was drawn with (canvas size), for motion_view_proj().
+    void set_motion_depth(Handle depth);
+    [[nodiscard]] Handle motion_depth() const noexcept { return motion_depth_; }
+    /// Moving sprites for the 3D motion vectors: `count` records of 8 floats in a buffer
+    /// (x0 y0 x1 y1 canvas pixels, depth, unused, mx my = previous - current pixels).
+    void set_motion_sprites(VkDeviceAddress address, std::uint32_t count) noexcept {
+        motion_sprites_ = address;
+        motion_sprite_count_ = address ? count : 0;
+    }
+    [[nodiscard]] std::uint32_t motion_sprite_count() const noexcept { return motion_sprite_count_; }
+    /// What the last DLSS motion vectors came from: "camera" or "view_proj".
+    [[nodiscard]] const char* dlss_motion_source() const noexcept {
+        return dlss_.source_3d ? "view_proj" : "camera";
+    }
     [[nodiscard]] std::optional<Camera> motion_camera() const noexcept { return motion_camera_; }
 
     [[nodiscard]] VkExtent2D swapchain_extent() const noexcept;
@@ -352,6 +378,9 @@ private:
     // depth target; the depth ones neither test nor write depth) and the present pass.
     std::array<std::array<Handle, 5>, 2> sprite_pipelines_{};
     Handle present_pipeline_;
+    Handle present_alpha_pipeline_;
+    Handle upscale_pipeline_;  ///< ScaleMode::Upscale  ///< the UI layer, alpha-blended over the scaled canvas
+    Handle ui_layer_;                ///< composited after scaling and DLSS (null = none)
     VkFormat present_format_ = VK_FORMAT_UNDEFINED;
 
     Handle canvas_;
@@ -398,10 +427,17 @@ private:
         bool active = false;  ///< last frame was upscaled
         Camera prev_camera;
         bool has_prev = false;
+        std::array<float, 16> prev_view_proj{};
+        bool source_3d = false;  ///< the last motion vectors came from motion_view_proj
         std::string status = "scale_mode is not DLSS";
     } dlss_;
     Handle dlss_motion_pipeline_;
+    Handle dlss_motion3d_pipeline_;
     std::optional<Camera> motion_camera_;
+    std::optional<std::array<float, 16>> motion_view_proj_;
+    Handle motion_depth_;
+    VkDeviceAddress motion_sprites_ = 0;
+    std::uint32_t motion_sprite_count_ = 0;
     std::vector<std::pair<Camera, std::uint64_t>> canvas_cameras_;  ///< sprites per camera
 };
 

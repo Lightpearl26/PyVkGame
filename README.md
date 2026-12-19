@@ -250,6 +250,33 @@ Any pipeline can draw into any target, because they all use the same format (RGB
 Layout transitions between passes are automatic. Drawing a target into itself raises an
 error.
 
+### ScaleMode.UPSCALE (0.4.0)
+
+`ScaleMode.UPSCALE` lays the canvas out like `FIT` and, when the window is larger, draws it
+with PyVkGame's own edge-adaptive upscaler: a Lanczos-2-like kernel over the 4 x 4 texels
+around each point, narrower across edges and wider along them, clamped to the local range
+(no halo). It is in the spirit of AMD FSR 1 (EASU), not AMD's code. It is a cheap fallback
+when DLSS is not available; for pixel art, `INTEGER` with `Filter.NEAREST` stays the crispest.
+
+### UI layer (0.4.0)
+
+A render target given to `set_ui_layer()` is drawn over the window **after** the canvas is
+scaled, and after DLSS: menus and text stay out of the upscaler and never smear. It is
+blended with its alpha and scaled with `scale_filter` into the same viewport as the canvas.
+The game draws into it like any render target and clears it itself.
+
+```python
+ui = renderer.create_render_target(640, 360)
+renderer.set_ui_layer(ui)
+# each frame
+renderer.set_target(ui)
+renderer.clear((0, 0, 0, 0))
+renderer.draw_text(font, "Hello", 8, 8)
+renderer.set_target(None)
+```
+
+`renderer.ui_layer` returns the target (or `None`); `set_ui_layer(None)` removes it.
+
 ### Depth (0.3.0)
 
 Custom pipelines can test and write a depth buffer, for 3D scenes (a diorama map, boxes and
@@ -491,6 +518,10 @@ also counts `dispatches`.
 
 ### Textures, shaders and pipelines (M2)
 
+Every function that takes a file path (`load_texture`, `load_shader`, `create_pipeline`,
+`load_effect`, `load_font`, `cache_dir`) accepts a `str` or an `os.PathLike` with any Unicode
+characters: on Windows the path is decoded as UTF-8, not in the ANSI code page.
+
 ```python
 import numpy as np
 import pyvkgame as pv
@@ -598,6 +629,30 @@ Type stubs (`_core.pyi`) are generated at build time, so editors and mypy see th
 
 Errors raise `pyvkgame.PyVkGameError` (a `RuntimeError`).
 Only one `Renderer` can exist at a time for now.
+
+
+#### Motion vectors in 3D (0.4.0)
+
+A 3D scene (a diorama, block maps) gives DLSS its camera as a view-projection matrix and the
+depth target it was drawn with. Each canvas pixel is reprojected with its depth into the
+previous frame, so the vectors are exact for everything static in the world:
+
+```python
+depth = renderer.create_depth_target(*renderer.logical_size)
+# each frame, after drawing the world with that depth target
+renderer.motion_view_proj = view_proj      # 4x4, clip = M @ (x, y, z, 1), depth 0..1
+renderer.motion_depth = depth
+```
+
+Characters and other sprites that move by themselves are given with
+`renderer.set_motion_sprites(buffer, count)`: `count` records of 8 float32 (x0, y0, x1, y1 in
+canvas pixels, the sprite's depth in NDC (its farthest point), unused, then mx, my = previous -
+current position in pixels). A pixel inside a rectangle and not farther than its sprite takes
+its motion, so DLSS follows walking characters instead of smearing them. Set it every frame.
+
+`renderer.dlss_motion_source` tells which vectors the last frame used (`"view_proj"` or
+`"camera"`). A depth target of another size than the canvas falls back to the 2D camera.
+Switching between the two drops the DLSS history.
 
 ### Environment variables
 
@@ -715,6 +770,8 @@ compiled to SPIR-V at build time and embedded, along with `shaders/include/pyvkg
 | M5 ✅ | Effects and post chain, compute with storage textures in submission order, hot reload, Slang and HLSL plugins |
 | M6 ✅ | Ray queries (acceleration structures, 2D shadows and line of sight); optional NVIDIA Streamline module: Reflex + DLSS Super Resolution |
 | 0.3.0 ✅ | Depth targets, depth test/write/compare and culling for custom pipelines; sprites, shapes, text and effects in depth passes; `examples/diorama.py` |
+| 0.4.1 | Per-sprite motion vectors for DLSS (`set_motion_sprites`) |
+| 0.4.0 ✅ | `ScaleMode.UPSCALE` (own edge-adaptive upscaler); file paths with any Unicode characters on Windows; UI layer drawn after scaling and DLSS (`set_ui_layer`); DLSS motion vectors from a 3D view-projection and depth (`motion_view_proj`, `motion_depth`) |
 | Later | Per-sprite motion vectors for DLSS; HUD drawn after upscaling; the audio library, then the game (Heritage of Alkya) |
 
 ## Stress test results (Overload)
@@ -774,8 +831,8 @@ Capacity probes:
 - Streamline (Reflex, DLSS) is Windows only, and tested on an RTX 5060 Ti (driver 610.88) with Streamline 2.14.16.
   - DLSS motion vectors only know the camera. Anything that moves on its own (sprites,
     particles), or stays put on screen while the camera moves (a HUD drawn on the canvas),
-    gets wrong motion vectors and can ghost or smear. Per-sprite velocity and a HUD pass
-    after upscaling are planned.
+    gets wrong motion vectors and can ghost or smear. Draw the HUD in the UI layer
+    (`set_ui_layer`), which is composited after DLSS. Moving sprites get their own motion with `set_motion_sprites`.
   - DLSS runs after the post-effect chain (effects run at canvas resolution), and only
     upscales: when the viewport is smaller than the canvas, the frame is drawn like `FIT`.
   - The interposer prints a line on stdout for every `sl.*.dll` it verifies

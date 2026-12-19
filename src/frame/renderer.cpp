@@ -11,8 +11,10 @@
 
 #include "core/error.hpp"
 #include "embedded/dlss_motion_comp.hpp"
+#include "embedded/dlss_motion3d_comp.hpp"
 #include "embedded/fullscreen_vert.hpp"
 #include "embedded/present_frag.hpp"
+#include "embedded/upscale_frag.hpp"
 #include "embedded/sprite_frag.hpp"
 #include "embedded/sprite_vert.hpp"
 #include "frame/swapchain.hpp"
@@ -24,6 +26,43 @@
 
 namespace pvk {
 namespace {
+
+using Mat4 = std::array<float, 16>;  // row-major
+
+Mat4 mat_mul(const Mat4& a, const Mat4& b) {
+    Mat4 r{};
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j)
+            for (int k = 0; k < 4; ++k) r[i * 4 + j] += a[i * 4 + k] * b[k * 4 + j];
+    return r;
+}
+
+/// Inverse of a 4x4 matrix (Gauss-Jordan with partial pivoting, in double); identity if singular.
+Mat4 mat_inverse(const Mat4& m) {
+    double a[4][8];
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 8; ++j) a[i][j] = j < 4 ? m[i * 4 + j] : (j - 4 == i ? 1.0 : 0.0);
+    for (int c = 0; c < 4; ++c) {
+        int pivot = c;
+        for (int r = c + 1; r < 4; ++r)
+            if (std::fabs(a[r][c]) > std::fabs(a[pivot][c])) pivot = r;
+        if (std::fabs(a[pivot][c]) < 1e-12) return {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        if (pivot != c)
+            for (int j = 0; j < 8; ++j) std::swap(a[c][j], a[pivot][j]);
+        const double inv = 1.0 / a[c][c];
+        for (int j = 0; j < 8; ++j) a[c][j] *= inv;
+        for (int r = 0; r < 4; ++r) {
+            if (r == c) continue;
+            const double f = a[r][c];
+            for (int j = 0; j < 8; ++j) a[r][j] -= f * a[c][j];
+        }
+    }
+    Mat4 out{};
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) out[i * 4 + j] = float(a[i][j + 4]);
+    return out;
+}
+
 
 constexpr std::uint64_t kNoTimeout = UINT64_MAX;
 
@@ -249,6 +288,16 @@ void Renderer::ensure_builtin_pipelines() {
         desc.color_format = swapchain_->format();
         desc.blend = BlendMode::None;
         present_pipeline_ = resources_->create_graphics_pipeline(desc, "<builtin>/present");
+        if (!present_alpha_pipeline_.is_null()) resources_->destroy_pipeline(present_alpha_pipeline_);
+        desc.blend = BlendMode::Alpha;
+        present_alpha_pipeline_ =
+            resources_->create_graphics_pipeline(desc, "<builtin>/present (ui layer)");
+        if (!upscale_pipeline_.is_null()) resources_->destroy_pipeline(upscale_pipeline_);
+        const ShaderModule up =
+            shaders_->from_spirv(words(kUpscaleFragSpirv), "<builtin>/upscale.frag");
+        desc.fragment = &up;
+        desc.blend = BlendMode::None;
+        upscale_pipeline_ = resources_->create_graphics_pipeline(desc, "<builtin>/upscale");
         present_format_ = swapchain_->format();
     }
 }
@@ -1164,8 +1213,39 @@ Handle Renderer::record_post_effects(VkCommandBuffer cmd) {
     return source;
 }
 
+void Renderer::set_motion_depth(Handle depth) {
+    if (!context_) throw Error("Renderer is closed");
+    if (!depth.is_null()) {
+        const TextureInfo* info = resources_->texture_info(depth);
+        if (info == nullptr) throw Error("Depth target was released");
+        if (!info->depth) throw Error("motion_depth must be a depth target (create_depth_target)");
+    }
+    motion_depth_ = depth;
+}
+
+void Renderer::set_ui_layer(Handle target) {
+    if (!context_) throw Error("Renderer is closed");
+    if (!target.is_null()) {
+        const TextureInfo* info = resources_->texture_info(target);
+        if (info == nullptr) throw Error("UI layer texture was released");
+        if (!info->render_target)
+            throw Error("The UI layer must be a render target (create_render_target)");
+    }
+    ui_layer_ = target;
+}
+
 void Renderer::record_present(VkCommandBuffer cmd, VkImage image, VkImageView view,
                               VkExtent2D extent, Handle shown, Filter filter) {
+    // The UI layer is sampled by the window pass: it must be readable (a target never drawn
+    // into this frame may still be in its initial layout).
+    std::optional<TextureAccess> ui;
+    if (!ui_layer_.is_null()) ui = resources_->texture_access(ui_layer_);
+    if (ui && *ui->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        image_barrier(cmd, ui->image, *ui->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        *ui->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
     image_barrier(cmd, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
                   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -1196,13 +1276,27 @@ void Renderer::record_present(VkCommandBuffer cmd, VkImage image, VkImageView vi
         VkDescriptorSet set = resources_->descriptor_set();
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, resources_->pipeline_layout(),
                                 0, 1, &set, 0, nullptr);
+        // UPSCALE: the edge-adaptive upscaler when the canvas is enlarged (and DLSS did not
+        // already produce a window-sized image).
+        const bool upscale = scale_mode_ == ScaleMode::Upscale &&
+                             (v.width > canvas->width || v.height > canvas->height);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                          resources_->pipeline(present_pipeline_)->handle);
-        const std::uint32_t push[2] = {canvas->index, sampler_index(filter, Wrap::Clamp)};
+                          resources_->pipeline(upscale ? upscale_pipeline_ : present_pipeline_)->handle);
+        const std::uint32_t push[3] = {canvas->index, sampler_index(filter, Wrap::Clamp), 0};
         vkCmdPushConstants(cmd, resources_->pipeline_layout(), VK_SHADER_STAGE_ALL, 0, sizeof push,
                            push);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         ++stats_.draw_calls;
+        if (ui) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              resources_->pipeline(present_alpha_pipeline_)->handle);
+            const std::uint32_t ui_push[3] = {ui->info->index,
+                                              sampler_index(scale_filter_, Wrap::Clamp), 1};
+            vkCmdPushConstants(cmd, resources_->pipeline_layout(), VK_SHADER_STAGE_ALL, 0,
+                               sizeof ui_push, ui_push);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+            ++stats_.draw_calls;
+        }
     }
     vkCmdEndRendering(cmd);
     ++stats_.passes;
@@ -1538,25 +1632,75 @@ Handle Renderer::record_dlss(VkCommandBuffer cmd, Handle shown, Filter& filter) 
         }
     }
 
-    // 1. Motion vectors from the camera change (the previous DLSS pass read them: barrier).
-    const Camera cam = frame_motion_camera();
-    const Camera prev = dlss_.has_prev ? dlss_.prev_camera : cam;
-    struct MotionPush {
-        std::uint32_t dst, pad;
-        float size[2], pos[2], zoom, rotation, prev_pos[2], prev_zoom, prev_rotation;
-    } push{motion->info->index, 0,          {float(dlss_.in_w), float(dlss_.in_h)},
-           {cam.x, cam.y},      cam.zoom,   cam.rotation,
-           {prev.x, prev.y},    prev.zoom,  prev.rotation};
+    // 1. Motion vectors (the previous DLSS pass read them: barrier): from the 3D
+    //    view-projection and the depth when the game gives them, else from the 2D camera.
+    std::optional<TextureAccess> depth_in;
+    if (motion_view_proj_ && !motion_depth_.is_null()) {
+        depth_in = resources_->texture_access(motion_depth_);
+        if (depth_in && (depth_in->info->width != dlss_.in_w || depth_in->info->height != dlss_.in_h))
+            depth_in.reset();
+    }
+    const bool use_3d = depth_in.has_value();
+    if (use_3d != dlss_.source_3d) dlss_.reset = true;  // other vectors: drop the history
     memory_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                    VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     VkDescriptorSet set = resources_->descriptor_set();
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                      resources_->pipeline(dlss_motion_pipeline_)->handle);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, resources_->pipeline_layout(), 0,
-                            1, &set, 0, nullptr);
-    vkCmdPushConstants(cmd, resources_->pipeline_layout(), VK_SHADER_STAGE_ALL, 0, sizeof push,
-                       &push);
+    const Camera cam = frame_motion_camera();
+    if (use_3d) {
+        if (dlss_motion3d_pipeline_.is_null()) {
+            const ShaderModule cs = shaders_->from_spirv(words(kDlssMotion3dCompSpirv),
+                                                         "<builtin>/dlss_motion3d.comp");
+            dlss_motion3d_pipeline_ =
+                resources_->create_compute_pipeline(cs, "<builtin>/dlss_motion3d");
+        }
+        if (*depth_in->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            image_barrier(cmd, depth_in->image, *depth_in->layout,
+                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                          VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
+            *depth_in->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        }
+        const Mat4& current = *motion_view_proj_;
+        const Mat4& previous = (dlss_.has_prev && dlss_.source_3d) ? dlss_.prev_view_proj : current;
+        const Mat4 reproject = mat_mul(previous, mat_inverse(current));
+        struct Motion3dPush {
+            float reproject[16];  // column-major for GLSL
+            std::uint32_t motion, depth_out, depth_in, sprite_count;
+            float size[2];
+            VkDeviceAddress sprites;
+        } push{};
+        push.sprite_count = motion_sprite_count_;
+        push.sprites = motion_sprites_;
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j) push.reproject[j * 4 + i] = reproject[i * 4 + j];
+        push.motion = motion->info->index;
+        push.depth_out = depth->info->index;
+        push.depth_in = depth_in->info->index;
+        push.size[0] = float(dlss_.in_w);
+        push.size[1] = float(dlss_.in_h);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                          resources_->pipeline(dlss_motion3d_pipeline_)->handle);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, resources_->pipeline_layout(),
+                                0, 1, &set, 0, nullptr);
+        vkCmdPushConstants(cmd, resources_->pipeline_layout(), VK_SHADER_STAGE_ALL, 0, sizeof push,
+                           &push);
+    } else {
+        const Camera prev = dlss_.has_prev && !dlss_.source_3d ? dlss_.prev_camera : cam;
+        struct MotionPush {
+            std::uint32_t dst, pad;
+            float size[2], pos[2], zoom, rotation, prev_pos[2], prev_zoom, prev_rotation;
+        } push{motion->info->index, 0,          {float(dlss_.in_w), float(dlss_.in_h)},
+               {cam.x, cam.y},      cam.zoom,   cam.rotation,
+               {prev.x, prev.y},    prev.zoom,  prev.rotation};
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                          resources_->pipeline(dlss_motion_pipeline_)->handle);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, resources_->pipeline_layout(),
+                                0, 1, &set, 0, nullptr);
+        vkCmdPushConstants(cmd, resources_->pipeline_layout(), VK_SHADER_STAGE_ALL, 0, sizeof push,
+                           &push);
+    }
     vkCmdDispatch(cmd, (dlss_.in_w + 7) / 8, (dlss_.in_h + 7) / 8, 1);
     ++stats_.dispatches;
     memory_barrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
@@ -1602,6 +1746,8 @@ Handle Renderer::record_dlss(VkCommandBuffer cmd, Handle shown, Filter& filter) 
                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                    VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
     dlss_.prev_camera = cam;
+    if (use_3d) dlss_.prev_view_proj = *motion_view_proj_;
+    dlss_.source_3d = use_3d;
     dlss_.has_prev = true;
     dlss_.reset = false;
     dlss_.active = true;

@@ -1,0 +1,57 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// DLSS motion vectors for a 3D scene: each canvas pixel is brought back to clip space with its
+// depth, reprojected by prev_view_proj * inverse(view_proj) (computed on the CPU), and the
+// vector previous - current is written in pixels. The depth is also copied into the DLSS
+// depth input.
+// Moving sprites (Renderer.set_motion_sprites): 8 floats each, x0 y0 x1 y1 (canvas pixels),
+// depth (NDC, the farthest of the sprite), unused, mx my (previous - current, pixels). A pixel
+// inside a sprite's rectangle and not farther than it takes the sprite's motion; the nearest
+// such sprite wins.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#include "pyvkgame.glsl"
+
+layout(buffer_reference, std430) readonly buffer Floats { float f[]; };
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant) uniform Push {
+    mat4 reproject;  // current NDC (x, y, depth, 1) -> previous clip
+    uint motion;     // storage texture (pvk_images index), RG = motion in pixels
+    uint depth_out;  // storage texture: DLSS depth input
+    uint depth_in;   // the game's depth target (pvk_textures index)
+    uint sprite_count;
+    vec2 size;
+    Floats sprites;  // moving sprites (sprite_count records)
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.size.x) || p.y >= int(pc.size.y)) return;
+    float depth = texelFetch(sampler2D(pvk_textures[nonuniformEXT(pc.depth_in)], pvk_samplers[0]),
+                             p, 0).r;
+    vec2 screen = vec2(p) + 0.5;
+    vec2 ndc = screen / pc.size * 2.0 - 1.0;
+    vec4 prev = pc.reproject * vec4(ndc, depth, 1.0);
+    vec2 motion = vec2(0.0);
+    if (abs(prev.w) > 1e-6) {
+        vec2 prev_screen = (prev.xy / prev.w * 0.5 + 0.5) * pc.size;
+        motion = prev_screen - screen;
+    }
+    float best = 2.0;
+    for (uint i = 0u; i < pc.sprite_count; ++i) {
+        const uint b = i * 8u;
+        const vec4 rect = vec4(pc.sprites.f[b], pc.sprites.f[b + 1u], pc.sprites.f[b + 2u],
+                               pc.sprites.f[b + 3u]);
+        const float sprite_depth = pc.sprites.f[b + 4u];
+        if (screen.x < rect.x || screen.x > rect.z || screen.y < rect.y || screen.y > rect.w) continue;
+        if (depth > sprite_depth + 1e-4) continue;  // the background behind the sprite
+        const float gap = abs(sprite_depth - depth);
+        if (gap < best) {
+            best = gap;
+            motion = vec2(pc.sprites.f[b + 6u], pc.sprites.f[b + 7u]);
+        }
+    }
+    imageStore(pvk_images[pc.motion], p, vec4(motion, 0.0, 0.0));
+    imageStore(pvk_images[pc.depth_out], p, vec4(depth, 0.0, 0.0, 0.0));
+}

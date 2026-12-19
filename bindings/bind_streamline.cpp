@@ -4,6 +4,7 @@
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 
+#include <array>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -122,7 +123,95 @@ void bind_streamline(nb::module_& m, nb::class_<pvk::Renderer>& cls) {
         .def_prop_rw("motion_camera", &pvk::Renderer::motion_camera,
                      &pvk::Renderer::set_motion_camera, nb::arg("camera").none(),
                      "Camera used for DLSS motion vectors. None: the camera that drew the most "
-                     "sprites on the canvas this frame.");
+                     "sprites on the canvas this frame.")
+        .def_prop_rw(
+            "motion_view_proj",
+            [](const pvk::Renderer& r) -> nb::object {
+                const auto m = r.motion_view_proj();
+                if (!m) return nb::none();
+                nb::object np = nb::module_::import_("numpy");
+                nb::list values;
+                for (float v : *m) values.append(v);
+                return np.attr("array")(values, "float32").attr("reshape")(4, 4);
+            },
+            [](pvk::Renderer& r, nb::handle value) {
+                if (value.is_none()) {
+                    r.set_motion_view_proj(std::nullopt);
+                    return;
+                }
+                nb::object np = nb::module_::import_("numpy");
+                nb::object arr = np.attr("asarray")(value, "float64");
+                const auto size = nb::cast<std::size_t>(arr.attr("size"));
+                const auto ndim = nb::cast<std::size_t>(arr.attr("ndim"));
+                if (size != 16 || (ndim != 1 && ndim != 2))
+                    throw nb::value_error("motion_view_proj must be a 4x4 matrix (or 16 values)");
+                if (ndim == 2 && nb::cast<std::size_t>(arr.attr("shape")[0]) != 4)
+                    throw nb::value_error("motion_view_proj must be a 4x4 matrix (or 16 values)");
+                const nb::object flat_obj = arr.attr("ravel")().attr("tolist")();
+                const nb::list flat = nb::cast<nb::list>(flat_obj);
+                std::array<float, 16> m{};
+                for (std::size_t i = 0; i < 16; ++i) m[i] = nb::cast<float>(flat[i]);
+                r.set_motion_view_proj(m);
+            },
+            nb::arg("value").none(),
+            "3D view-projection for DLSS motion vectors, as a 4x4 matrix with clip = M @ "
+            "(x, y, z, 1) and depth 0..1 (row-major numpy convention). Set it every frame "
+            "with motion_depth: each pixel is reprojected with its depth. None: the 2D camera.")
+        .def_prop_rw(
+            "motion_depth",
+            [](pvk::Renderer& r) -> nb::object {
+                nb::object self = nb::find(&r);
+                if (r.motion_depth().is_null() || !nb::hasattr(self, "_motion_depth"))
+                    return nb::none();
+                return self.attr("_motion_depth");
+            },
+            [](pvk::Renderer& r, nb::handle value) {
+                pvk::Handle handle;
+                if (!value.is_none()) {
+                    PyTexture& t = nb::cast<PyTexture&>(value);
+                    (void)t.info();
+                    handle = t.handle;
+                }
+                r.set_motion_depth(handle);
+                nb::find(&r).attr("_motion_depth") = value.is_none() ? nb::none() : nb::borrow(value);
+            },
+            nb::arg("value").none(),
+            "Depth target the scene was drawn with (the canvas size), read with "
+            "motion_view_proj for DLSS motion vectors.")
+        .def(
+            "set_motion_sprites",
+            [](pvk::Renderer& r, nb::handle buffer, std::uint32_t count) {
+                nb::object self = nb::find(&r);
+                if (buffer.is_none()) {
+                    r.set_motion_sprites(0, 0);
+                    self.attr("_motion_sprites") = nb::none();
+                    return;
+                }
+                PyBuffer& b = nb::cast<PyBuffer&>(buffer);
+                const auto& info = b.get();
+                if (std::uint64_t(count) * 32u > info.size)
+                    throw nb::value_error("set_motion_sprites: count records of 32 bytes do not fit "
+                                          "in the buffer");
+                r.set_motion_sprites(info.address, count);
+                self.attr("_motion_sprites") = nb::make_tuple(nb::borrow(buffer), count);
+            },
+            "buffer"_a.none(), "count"_a = 0,
+            "Moving sprites for DLSS 3D motion vectors: `count` records of 8 float32 in `buffer`: "
+            "x0, y0, x1, y1 (canvas pixels), depth (NDC, the farthest of the sprite), unused, mx, my "
+            "(previous - current position, pixels). A pixel in a rectangle and not farther than its "
+            "sprite moves with it. Set it every frame; None removes them.")
+        .def_prop_ro(
+            "motion_sprites",
+            [](pvk::Renderer& r) -> nb::object {
+                nb::object self = nb::find(&r);
+                if (r.motion_sprite_count() == 0 || !nb::hasattr(self, "_motion_sprites"))
+                    return nb::none();
+                return self.attr("_motion_sprites");
+            },
+            "(buffer, count) given to set_motion_sprites(), or None.")
+        .def_prop_ro("dlss_motion_source",
+                     [](const pvk::Renderer& r) { return std::string(r.dlss_motion_source()); },
+                     "What the last DLSS motion vectors came from: 'camera' or 'view_proj'.");
 }
 
 }  // namespace pvkpy

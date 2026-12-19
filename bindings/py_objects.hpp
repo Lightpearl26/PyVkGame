@@ -2,6 +2,7 @@
 
 #include <nanobind/nanobind.h>
 
+#include <filesystem>
 #include <memory>
 #include <string>
 
@@ -135,7 +136,8 @@ void bind_streamline_types(nb::module_& m);
 void prepare_post_effects(pvk::Renderer& r);
 std::shared_ptr<pvk::ShaderModule> resolve_shader(pvk::Renderer& r, nb::handle obj,
                                                   pvk::ShaderStage expected);
-std::string to_path(nb::handle obj);
+/// A file system path from a Python str or os.PathLike, decoded as UTF-8 (Windows too).
+std::filesystem::path to_path(nb::handle obj);
 
 std::vector<std::uint8_t> pack_push_constants(const pvk::Pipeline& pipeline, nb::handle value);
 

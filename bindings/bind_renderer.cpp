@@ -21,8 +21,11 @@ namespace {
 
 }  // namespace
 
-std::string to_path(nb::handle obj) {
-    return nb::cast<std::string>(nb::module_::import_("os").attr("fspath")(obj));
+std::filesystem::path to_path(nb::handle obj) {
+    // A narrow std::string would be read in the ANSI code page on Windows: build the path
+    // from UTF-8 explicitly.
+    const std::string utf8 = nb::cast<std::string>(nb::module_::import_("os").attr("fspath")(obj));
+    return std::filesystem::path(std::u8string(utf8.begin(), utf8.end()));
 }
 
 namespace {
@@ -100,7 +103,7 @@ void bind_renderer(nb::module_& m) {
                 config.context.app_name = std::move(app_name);
                 config.context.streamline = streamline;
                 config.reflex_mode = reflex_mode;
-                if (!cache_dir.is_none()) config.cache_dir = std::filesystem::path(to_path(cache_dir));
+                if (!cache_dir.is_none()) config.cache_dir = to_path(cache_dir);
                 new (self) pvk::Renderer(window, config);
                 self->set_auto_reload(hot_reload);
             },

@@ -77,7 +77,7 @@ std::u32string decode_utf8(std::string_view s) {
 Font::Font(std::shared_ptr<ResourceManager> resources, const std::filesystem::path& path, int size)
     : resources_(std::move(resources)) {
     std::ifstream in(path, std::ios::binary);
-    if (!in) throw Error("Cannot open font file: " + path.string());
+    if (!in) throw Error("Cannot open font file: " + utf8(path));
     data_.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
     init(size);
 }
